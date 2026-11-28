@@ -1947,10 +1947,7 @@ mod tests {
     }
 
     #[test]
-    fn docker_config_grant_inside_denied_dir_is_allowed_after_deny() {
-        // --docker-config grants only ~/.docker/config.json; the .docker
-        // dir deny stays, and the file's allow must be emitted AFTER the
-        // deny loop or it loses (last-match-wins).
+    fn docker_config_opt_in_exempts_dotdir_deny_and_keeps_read_narrow() {
         let _env = ENV_LOCK.lock().unwrap();
         let home = std::env::temp_dir().join(format!(
             "ai-jail-seatbelt-docker-config-{}",
@@ -1979,17 +1976,18 @@ mod tests {
             "(allow file-read* (literal \"{}\"))",
             config_json.display()
         );
+        let broad_allow =
+            format!("(allow file-read* (subpath \"{}\"))", docker.display());
         let profile =
             generate_sbpl_profile(&config, Path::new("/tmp/test-project"));
-        let (Some(deny_at), Some(allow_at)) =
-            (profile.find(&deny), profile.rfind(&allow))
-        else {
-            panic!("missing docker deny/allow in profile:\n{profile}");
-        };
         assert!(
-            allow_at > deny_at,
-            "config.json's winning allow (its last occurrence) must follow \
-             the .docker deny; SBPL is last-match-wins"
+            !profile.contains(&deny),
+            "the explicit Docker config opt-in must remove the conflicting deny"
+        );
+        assert!(profile.contains(&allow), "config.json must remain readable");
+        assert!(
+            !profile.contains(&broad_allow),
+            "the config opt-in must not grant the whole .docker directory"
         );
 
         let _ = std::fs::remove_dir_all(&home);
