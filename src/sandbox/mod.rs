@@ -559,11 +559,14 @@ pub(crate) fn browser_profile_guard(config: &Config) -> BrowserProfileGuard {
 }
 
 /// Build the list of dotdir names exempted from the deny list by
-/// explicit user flags (e.g. --ssh exempts ".ssh").
+/// explicit user opt-ins (e.g. --ssh exempts ".ssh").
 pub fn dotdir_exemptions(config: &Config) -> Vec<&'static str> {
     let mut exempt = Vec::new();
     if config.ssh_enabled() {
         exempt.push(".ssh");
+    }
+    if config.docker_config_enabled() {
+        exempt.push(".docker");
     }
     exempt
 }
@@ -3224,6 +3227,31 @@ mod tests {
         assert!(!is_dotdir_denied(".ssh", &[], &[".ssh"]));
         // Other denied dirs unaffected
         assert!(is_dotdir_denied(".gnupg", &[], &[".ssh"]));
+    }
+
+    #[test]
+    fn docker_config_opt_in_exempts_docker_from_deny() {
+        let defaults = Config::default();
+        assert!(is_dotdir_denied(
+            ".docker",
+            &[],
+            &dotdir_exemptions(&defaults)
+        ));
+
+        let enabled = Config {
+            docker_config: Some(true),
+            ..Config::default()
+        };
+        assert!(!is_dotdir_denied(
+            ".docker",
+            &[],
+            &dotdir_exemptions(&enabled)
+        ));
+        assert!(is_dotdir_denied(
+            ".gnupg",
+            &[],
+            &dotdir_exemptions(&enabled)
+        ));
     }
 
     #[test]
