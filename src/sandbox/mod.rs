@@ -1830,6 +1830,16 @@ pub fn check() -> Result<(), String> {
     }
 }
 
+/// macOS only: refuse to nest Seatbelt (no-op on Linux).
+pub fn check_not_nested(dry_run: bool) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    if let Some(warning) = seatbelt::check_not_nested(dry_run)? {
+        output::warn(warning);
+    }
+    let _ = dry_run;
+    Ok(())
+}
+
 pub fn prepare() -> Result<SandboxGuard, String> {
     #[cfg(target_os = "linux")]
     {
