@@ -130,7 +130,7 @@ If we add anything, it should be Landlock as a second layer: apply restrictions 
 - Extrasafe: https://docs.rs/extrasafe
 - nsjail: https://github.com/google/nsjail
 - Firejail CVE-2022-31214: https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2022-31214
-- Anthropic sandbox-runtime: https://github.com/anthropic-experimental/sandbox-runtime
+- Anthropic sandbox-runtime: https://github.com/anthropics/sandbox-runtime
 - OpenAI Codex CLI: https://github.com/openai/codex (`codex-rs/linux-sandbox`, `codex-rs/network-proxy`)
 - nono: https://github.com/nolabs-ai/nono
 - sandvault: https://github.com/webcoyote/sandvault
