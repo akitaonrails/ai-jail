@@ -35,6 +35,41 @@ pub fn check() -> Result<(), String> {
     }
 }
 
+const NESTED_MSG: &str = "ai-jail is already running inside a macOS \
+    sandbox (Seatbelt cannot be nested). Run ai-jail from an unsandboxed \
+    shell, or disable the outer sandbox.";
+
+unsafe extern "C" {
+    // <sandbox.h>; variadic tail unused. Returns non-zero when the pid is
+    // sandboxed (verified: 0 unsandboxed, 1 under sandbox-exec).
+    fn sandbox_check(pid: i32, operation: *const u8, kind: i32, ...) -> i32;
+}
+
+fn already_sandboxed() -> bool {
+    // SANDBOX_FILTER_NONE = 0, NULL operation: "is this pid sandboxed".
+    unsafe {
+        sandbox_check(std::process::id() as i32, std::ptr::null(), 0) != 0
+    }
+}
+
+/// Seatbelt cannot nest: `sandbox-exec` inside a sandboxed process fails
+/// with `sandbox_apply: Operation not permitted`. Fail fast with a clear
+/// message; a dry run only gets a warning since it applies nothing.
+pub fn check_not_nested(dry_run: bool) -> Result<Option<&'static str>, String> {
+    nested_decision(already_sandboxed(), dry_run)
+}
+
+fn nested_decision(
+    sandboxed: bool,
+    dry_run: bool,
+) -> Result<Option<&'static str>, String> {
+    match (sandboxed, dry_run) {
+        (false, _) => Ok(None),
+        (true, true) => Ok(Some(NESTED_MSG)),
+        (true, false) => Err(NESTED_MSG.into()),
+    }
+}
+
 pub fn platform_notes(config: &Config) {
     output::warn(
         "macOS backend uses deprecated sandbox-exec; treat this as legacy containment.",
@@ -3262,6 +3297,15 @@ mod tests {
             )),
             "regex must not be an unbounded prefix"
         );
+    }
+
+    #[test]
+    fn nested_sandbox_fails_fast_but_dry_run_only_warns() {
+        assert_eq!(nested_decision(false, false), Ok(None));
+        assert_eq!(nested_decision(false, true), Ok(None));
+        let err = nested_decision(true, false).unwrap_err();
+        assert!(err.contains("already running inside a macOS sandbox"));
+        assert_eq!(nested_decision(true, true), Ok(Some(NESTED_MSG)));
     }
 
     #[test]
