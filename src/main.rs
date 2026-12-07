@@ -2100,6 +2100,7 @@ fn run(
     let config = launch_runner.config();
     // Check sandbox tool is available
     sandbox::check()?;
+    sandbox::check_not_nested(cli.dry_run)?;
 
     // Platform-specific info messages (e.g. no-op flags on macOS)
     sandbox::platform_notes(config);
@@ -2748,6 +2749,7 @@ fn error_exit_code(message: &str) -> i32 {
         || message.contains("Failed to execute bwrap")
         || message.contains("bwrap found at")
         || message.contains("sandbox-exec not found")
+        || message.contains("already running inside a macOS sandbox")
     {
         integration::EXIT_BACKEND_UNAVAILABLE
     } else {
@@ -3954,6 +3956,13 @@ mod tests {
                 "AJ-ENV-002 approved environment variable is missing"
             ),
             crate::integration::EXIT_BLOCKED
+        );
+        assert_eq!(
+            error_exit_code(
+                "ai-jail is already running inside a macOS sandbox \
+                 (Seatbelt cannot be nested)."
+            ),
+            crate::integration::EXIT_BACKEND_UNAVAILABLE
         );
         assert_eq!(error_exit_code("ordinary configuration error"), 1);
     }

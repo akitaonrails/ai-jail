@@ -153,3 +153,71 @@ fn macos_hard_browser_uses_and_cleans_session_storage() {
         "hard-profile state must be removed after the browser exits"
     );
 }
+
+#[test]
+fn refuses_root_home_ancestor_and_system_roots_as_project_dir() {
+    let tree = TestTree::new("refuse-broad-cwd");
+    let external_xdg = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("dry-run-ext-xdg-{}", std::process::id()));
+    std::fs::create_dir_all(&external_xdg).unwrap();
+
+    for bad_cwd in [
+        PathBuf::from("/"),
+        tree.home.clone(),
+        tree.root.clone(),
+        PathBuf::from("/tmp"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_ai-jail"))
+            .args([
+                "--dry-run",
+                "--no-mise",
+                "--no-toolchains",
+                "--no-agent-state",
+                "--no-network",
+                "/bin/true",
+            ])
+            .env("HOME", &tree.home)
+            .env("XDG_CONFIG_HOME", &external_xdg)
+            .env_remove("AI_JAIL_QUIET")
+            .current_dir(&bad_cwd)
+            .output()
+            .unwrap();
+        assert!(
+            !output.status.success(),
+            "expected refusal for cwd {}, got: {output:?}",
+            bad_cwd.display()
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("Refusing project directory"),
+            "unexpected stderr for cwd {}: {stderr}",
+            bad_cwd.display()
+        );
+    }
+
+    // Even when HOME and XDG_CONFIG_HOME are unset (store unavailable),
+    // `/` must still be refused before building the sandbox command.
+    let no_home = Command::new(env!("CARGO_BIN_EXE_ai-jail"))
+        .args([
+            "--dry-run",
+            "--no-mise",
+            "--no-toolchains",
+            "--no-agent-state",
+            "--no-network",
+            "/bin/true",
+        ])
+        .env_remove("HOME")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("AI_JAIL_QUIET")
+        .current_dir("/")
+        .output()
+        .unwrap();
+    assert!(!no_home.status.success(), "{no_home:?}");
+    assert!(
+        String::from_utf8_lossy(&no_home.stderr)
+            .contains("Refusing project directory /"),
+        "{no_home:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&external_xdg);
+}

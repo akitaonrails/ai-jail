@@ -324,6 +324,75 @@ fn path_is_within(path: &Path, dir: &Path) -> bool {
     path == dir || path.starts_with(dir)
 }
 
+const PROTECTED_PROJECT_SYSTEM_ROOTS: &[&str] = &[
+    "/proc", "/dev", "/sys", "/tmp", "/run", "/etc", "/usr", "/var", "/bin",
+    "/sbin", "/lib", "/lib64", "/System", "/Library", "/private",
+];
+
+/// Refuse launch/policy directories broad enough to shadow the sandbox's own
+/// isolated mounts (`/`, `$HOME` or an ancestor of `$HOME`, and system roots
+/// such as `/proc`, `/dev`, `/tmp`, `/run`, `/etc`, `/usr`, `/var`). Narrower
+/// subdirectories inside `/tmp` or `$HOME` remain valid project directories.
+pub(crate) fn validate_project_dir(
+    canonical_project: &Path,
+) -> Result<(), String> {
+    let canonical_home = std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .map(|home| crate::sandbox::canonicalize_existing_prefix(&home));
+    let system_roots: Vec<PathBuf> = PROTECTED_PROJECT_SYSTEM_ROOTS
+        .iter()
+        .map(Path::new)
+        .filter(|path| path.exists())
+        .map(crate::sandbox::canonicalize_existing_prefix)
+        .collect();
+    validate_project_dir_with(
+        canonical_project,
+        canonical_home.as_deref(),
+        &system_roots,
+    )
+}
+
+fn validate_project_dir_with(
+    canonical_project: &Path,
+    canonical_home: Option<&Path>,
+    protected_system_roots: &[PathBuf],
+) -> Result<(), String> {
+    if canonical_project == Path::new("/") {
+        return Err(
+            "Refusing project directory /: binding the filesystem root would \
+             shadow the sandbox's isolated /proc, /dev, /tmp, and /run mounts; \
+             run ai-jail from a project directory"
+                .into(),
+        );
+    }
+    if let Some(home) = canonical_home
+        && path_is_within(home, canonical_project)
+    {
+        return Err(format!(
+            "Refusing project directory {}: starting from $HOME or an ancestor \
+             of $HOME ({}) would shadow home-directory isolation; run ai-jail \
+             from a project subdirectory",
+            canonical_project.display(),
+            home.display()
+        ));
+    }
+    if let Some(system_root) = protected_system_roots
+        .iter()
+        .find(|root| path_is_within(root, canonical_project))
+    {
+        return Err(format!(
+            "Refusing project directory {}: binding {} or an ancestor of it \
+             would shadow the sandbox's isolated system mounts; run ai-jail \
+             from a project subdirectory",
+            canonical_project.display(),
+            system_root.display()
+        ));
+    }
+    Ok(())
+}
+
 fn canonical_or_absolute(path: &Path) -> Result<PathBuf, String> {
     if path.exists() {
         fs::canonicalize(path)
@@ -404,12 +473,21 @@ impl StorePaths {
             }
             Err(error) => return Err(error),
         };
-        if path_is_within(&root, &canonical_project) {
+        if canonical_project == Path::new("/") {
+            return validate_project_dir(&canonical_project)
+                .map(|()| unreachable!());
+        }
+        let canonical_root =
+            crate::sandbox::canonicalize_existing_prefix(&root);
+        if path_is_within(&root, &canonical_project)
+            || path_is_within(&canonical_root, &canonical_project)
+        {
             return Err(format!(
                 "Refusing trusted config store inside project: {}",
                 root.display()
             ));
         }
+        validate_project_dir(&canonical_project)?;
         let identity = project_identity(&canonical_project);
         let legacy_global = std::env::var_os("HOME")
             .map(PathBuf::from)
@@ -469,7 +547,7 @@ impl StorePaths {
             Err(reason) => return Ok((self, Some(reason))),
         };
         let canonical_store =
-            fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
+            crate::sandbox::canonicalize_existing_prefix(&self.root);
         if path_is_within(&self.root, &root)
             || path_is_within(&canonical_store, &root)
         {
@@ -478,6 +556,7 @@ impl StorePaths {
                 self.root.display()
             ));
         }
+        validate_project_dir(&root)?;
         let identity = project_identity(&root);
         self.project = self
             .root
@@ -3901,5 +3980,51 @@ mod tests {
         );
         assert!(!worktree.project.is_file());
         assert!(paths_have_external_policy(worktree));
+    }
+
+    #[test]
+    fn validate_project_dir_refuses_root_home_ancestors_and_system_roots() {
+        let roots = vec![
+            PathBuf::from("/proc"),
+            PathBuf::from("/dev"),
+            PathBuf::from("/private/tmp"),
+            PathBuf::from("/private/var"),
+            PathBuf::from("/usr"),
+        ];
+        let home = Path::new("/Users/alice");
+
+        for refused in [
+            Path::new("/"),
+            Path::new("/Users"),
+            Path::new("/Users/alice"),
+            Path::new("/proc"),
+            Path::new("/dev"),
+            Path::new("/private"),
+            Path::new("/private/tmp"),
+            Path::new("/private/var"),
+            Path::new("/usr"),
+        ] {
+            assert!(
+                validate_project_dir_with(refused, Some(home), &roots).is_err(),
+                "{} should be refused as project_dir",
+                refused.display()
+            );
+        }
+
+        for allowed in [
+            Path::new("/Users/alice/Projects/app"),
+            Path::new("/Users/bob/Projects/app"),
+            Path::new("/private/tmp/scratch-project"),
+            Path::new("/private/var/folders/ab/cd/T/work"),
+            Path::new("/usr/local/src/project"),
+            Path::new("/mnt/data/Projects/ai-jail"),
+        ] {
+            assert_eq!(
+                validate_project_dir_with(allowed, Some(home), &roots),
+                Ok(()),
+                "{} should be allowed as project_dir",
+                allowed.display()
+            );
+        }
     }
 }
