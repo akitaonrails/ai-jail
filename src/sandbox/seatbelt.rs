@@ -3718,43 +3718,45 @@ mod tests {
 
         if Path::new("/usr/bin/sandbox-exec").is_file() && !already_sandboxed()
         {
-            let sh = |script: &str| {
-                Command::new("/usr/bin/sandbox-exec")
-                    .arg("-p")
-                    .arg(&profile)
-                    .arg("--")
-                    .arg("/bin/sh")
-                    .arg("-c")
-                    .arg(script)
-                    .current_dir(&canonical)
-                    .output()
-                    .expect("sandbox-exec")
-                    .status
-                    .success()
-            };
+            let output = Command::new("/usr/bin/sandbox-exec")
+                .args([
+                    "-p",
+                    &profile,
+                    "--",
+                    "/bin/sh",
+                    "-c",
+                    "set -eu; \
+                     if printf x > .git/hooks/pre-commit 2>/dev/null; then exit 10; fi; \
+                     if printf x >> .git/config 2>/dev/null; then exit 11; fi; \
+                     if printf x > .gitmodules 2>/dev/null; then exit 12; fi; \
+                     printf blob > .git/objects/probe; \
+                     /bin/cat .git/config >/dev/null; \
+                     /bin/mv .git .git.bak; \
+                     /bin/mkdir -p .git/hooks; \
+                     if printf x > .git/hooks/pre-commit 2>/dev/null; then exit 13; fi",
+                ])
+                .current_dir(&canonical)
+                .output()
+                .expect("sandbox-exec");
             assert!(
-                !sh("echo x > .git/hooks/pre-commit"),
-                "writing .git/hooks/pre-commit must be denied"
+                output.status.success(),
+                "status={:?}, stderr={}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
             );
-            assert!(
-                !sh("echo x >> .git/config"),
-                "modifying .git/config must be denied"
+            assert!(!canonical.join(".git/hooks/pre-commit").exists());
+            assert!(!canonical.join(".gitmodules").exists());
+            assert_eq!(
+                std::fs::read_to_string(canonical.join(".git.bak/config"))
+                    .unwrap(),
+                "[core]\n"
             );
-            assert!(
-                !sh("echo x > .gitmodules"),
-                "creating .gitmodules must be denied"
-            );
-            assert!(
-                !sh(
-                    "mv .git .git.bak && mkdir -p .git/hooks && echo x > .git/hooks/pre-commit"
-                ),
-                "renaming .git must not bypass Seatbelt regex protection"
-            );
-            assert!(
-                sh(
-                    "echo blob > .git/objects/probe && cat .git/config >/dev/null"
-                ),
-                ".git/objects writes and .git/config reads must still succeed"
+            assert_eq!(
+                std::fs::read_to_string(
+                    canonical.join(".git.bak/objects/probe")
+                )
+                .unwrap(),
+                "blob"
             );
         }
 
