@@ -478,6 +478,22 @@ fn generate_sbpl_profile_for_tty(
         project_dir,
     );
     deny_paths.extend(explicit_deny_paths.clone());
+    let home = super::home_dir();
+    let mut user_deny_paths: Vec<PathBuf> = config
+        .hide_dotdirs
+        .iter()
+        .map(|name| {
+            canonicalize_or_keep(
+                &home.join(format!(".{}", name.trim_start_matches('.'))),
+            )
+        })
+        .collect();
+    user_deny_paths.extend(
+        mask_patterns
+            .iter()
+            .chain(explicit_deny_paths.iter())
+            .map(|p| canonicalize_or_keep(p)),
+    );
     let writable_paths = macos_writable_paths(project_dir, config, lockdown);
     let atomic_paths = macos_atomic_write_paths(config);
     let resolved_read_paths = macos_read_paths(config, project_dir);
@@ -543,6 +559,7 @@ fn generate_sbpl_profile_for_tty(
         config,
         project_dir,
         &deny_paths,
+        &user_deny_paths,
         &credentials,
         is_claude,
     );
@@ -1049,6 +1066,7 @@ fn push_file_read_section(
     config: &Config,
     project_dir: &Path,
     deny_paths: &[PathBuf],
+    user_deny_paths: &[PathBuf],
     credentials: &[PathBuf],
     is_claude: bool,
 ) {
@@ -1127,15 +1145,25 @@ fn push_file_read_section(
     for deny_path in deny_paths {
         push_path_rule(profile, "deny", "file-read*", deny_path);
     }
-    // Credential grants that sit inside a still-denied subtree need
-    // their allow AFTER the denies: SBPL is last-match-wins, so an
-    // earlier allow would lose. --docker-config's config.json under the
-    // denied ~/.docker is the case; full-dir grants were already
-    // retained out of the deny list (#187).
+    // Credential grants that sit inside a still-denied built-in subtree
+    // need both their leaf allow and their ancestor read-metadata literals
+    // re-emitted AFTER the denies: SBPL is last-match-wins, and `(deny
+    // file-read* (subpath ".../.docker"))` covers `file-read-metadata` on
+    // `.docker` itself, which otherwise blocks traversal to `config.json`.
+    // Explicit user hides, masks, and deny-paths on the credential or any
+    // of its ancestors still win.
+    let mut allowed_credentials = Vec::new();
     for path in credentials {
-        if !deny_paths.contains(path) {
+        let canonical = canonicalize_or_keep(path);
+        let user_denied =
+            user_deny_paths.iter().any(|d| canonical.starts_with(d));
+        if !deny_paths.contains(path) && !user_denied {
             push_path_rule(profile, "allow", "file-read*", path);
+            allowed_credentials.push(canonical);
         }
+    }
+    if !allowed_credentials.is_empty() {
+        push_ancestor_metadata_rules(profile, &allowed_credentials);
     }
     profile.push('\n');
 }
@@ -1993,24 +2021,28 @@ mod tests {
     }
 
     #[test]
-    fn docker_config_grant_inside_denied_dir_is_allowed_after_deny() {
-        // --docker-config grants only ~/.docker/config.json; the .docker
-        // dir deny stays, and the file's allow must be emitted AFTER the
-        // deny loop or it loses (last-match-wins).
+    fn docker_config_grant_inside_denied_dir_reemits_leaf_and_parent_metadata()
+    {
         let _env = ENV_LOCK.lock().unwrap();
         let home = std::env::temp_dir().join(format!(
             "ai-jail-seatbelt-docker-config-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&home);
+        let project = home.join("project");
         std::fs::create_dir_all(home.join(".docker")).unwrap();
-        std::fs::write(home.join(".docker/config.json"), "{}\n").unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(home.join(".docker/config.json"), "{\"auths\":{}}\n")
+            .unwrap();
+        std::fs::write(home.join(".docker/key.pem"), "secret-key\n").unwrap();
         // Canonical like the profile: /var -> /private/var on macOS.
         let home = std::fs::canonicalize(&home).unwrap();
+        let project = std::fs::canonicalize(&project).unwrap();
         let _home = EnvVarGuard::set("HOME", home.as_os_str());
 
         let docker = home.join(".docker");
         let config_json = docker.join("config.json");
+        let key_pem = docker.join("key.pem");
         let config = Config {
             command: vec!["bash".into()],
             no_mise: Some(true),
@@ -2025,20 +2057,90 @@ mod tests {
             "(allow file-read* (literal \"{}\"))",
             config_json.display()
         );
-        let profile =
-            generate_sbpl_profile(&config, Path::new("/tmp/test-project"));
-        let (Some(deny_at), Some(allow_at)) =
-            (profile.find(&deny), profile.rfind(&allow))
-        else {
-            panic!("missing docker deny/allow in profile:\n{profile}");
-        };
+        let metadata = format!(
+            "(allow file-read-metadata (literal \"{}\"))",
+            docker.display()
+        );
+        let broad_allow =
+            format!("(allow file-read* (subpath \"{}\"))", docker.display());
+        let profile = generate_sbpl_profile(&config, &project);
+
+        let deny_at = profile
+            .find(&deny)
+            .expect(".docker subtree deny must remain in place");
+        let allow_at = profile
+            .rfind(&allow)
+            .expect("config.json literal allow must be present");
+        let metadata_at = profile
+            .rfind(&metadata)
+            .expect(".docker read-metadata literal must be re-emitted");
         assert!(
-            allow_at > deny_at,
-            "config.json's winning allow (its last occurrence) must follow \
-             the .docker deny; SBPL is last-match-wins"
+            allow_at > deny_at && metadata_at > deny_at,
+            "both config.json allow and .docker metadata literal must follow \
+             the .docker subpath deny (SBPL is last-match-wins):\n{profile}"
+        );
+        assert!(
+            !profile.contains(&broad_allow),
+            "the config opt-in must not grant the whole .docker directory"
         );
 
+        // Live Seatbelt enforcement check (when unsandboxed): config.json is
+        // readable, while sibling secrets (key.pem) and directory listing
+        // stay denied.
+        if Path::new("/usr/bin/sandbox-exec").is_file() && !already_sandboxed()
+        {
+            assert!(
+                run_with_profile(&profile, "/bin/cat", &config_json),
+                "config.json must be readable under sandbox-exec"
+            );
+            assert!(
+                !run_with_profile(&profile, "/bin/cat", &key_pem),
+                "sibling ~/.docker/key.pem must remain unreadable"
+            );
+            assert!(
+                !run_with_profile(&profile, "/bin/ls", &docker),
+                "listing ~/.docker must remain denied"
+            );
+
+            // Explicit user deny on ~/.docker still wins over --docker-config.
+            let explicitly_denied = Config {
+                deny_paths: vec![docker.clone()],
+                ..config
+            };
+            let denied_profile =
+                generate_sbpl_profile(&explicitly_denied, &project);
+            assert!(
+                !run_with_profile(&denied_profile, "/bin/cat", &config_json),
+                "explicit --deny-path ~/.docker must override --docker-config"
+            );
+        } else {
+            let explicitly_denied = Config {
+                deny_paths: vec![docker.clone()],
+                ..config
+            };
+            let denied_profile =
+                generate_sbpl_profile(&explicitly_denied, &project);
+            assert_eq!(
+                denied_profile.matches(&allow).count(),
+                1,
+                "explicit --deny-path ~/.docker must suppress post-deny allow"
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    fn run_with_profile(profile: &str, prog: &str, arg: &Path) -> bool {
+        Command::new("/usr/bin/sandbox-exec")
+            .arg("-p")
+            .arg(profile)
+            .arg("--")
+            .arg(prog)
+            .arg(arg)
+            .output()
+            .expect("failed to run sandbox-exec")
+            .status
+            .success()
     }
 
     #[test]

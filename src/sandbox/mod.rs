@@ -587,7 +587,10 @@ pub(crate) fn browser_profile_guard(config: &Config) -> BrowserProfileGuard {
 }
 
 /// Build the list of dotdir names exempted from the deny list by
-/// explicit user flags (e.g. --ssh exempts ".ssh").
+/// explicit full-directory user opt-ins (e.g. --ssh exempts ".ssh").
+/// Narrow file-only grants such as --docker-config (~/.docker/config.json)
+/// must NOT exempt the parent dotdir here or --no-private-home would
+/// mount the entire ~/.docker directory (TLS keys, contexts, etc.).
 pub fn dotdir_exemptions(config: &Config) -> Vec<&'static str> {
     let mut exempt = Vec::new();
     if config.ssh_enabled() {
@@ -3262,6 +3265,31 @@ mod tests {
         assert!(!is_dotdir_denied(".ssh", &[], &[".ssh"]));
         // Other denied dirs unaffected
         assert!(is_dotdir_denied(".gnupg", &[], &[".ssh"]));
+    }
+
+    #[test]
+    fn docker_config_opt_in_keeps_docker_dotdir_denied() {
+        let defaults = Config::default();
+        assert!(is_dotdir_denied(
+            ".docker",
+            &[],
+            &dotdir_exemptions(&defaults)
+        ));
+
+        let enabled = Config {
+            docker_config: Some(true),
+            ..Config::default()
+        };
+        assert!(
+            is_dotdir_denied(".docker", &[], &dotdir_exemptions(&enabled)),
+            "--docker-config grants only ~/.docker/config.json and must not \
+             expose the whole ~/.docker directory under --no-private-home"
+        );
+        assert!(is_dotdir_denied(
+            ".gnupg",
+            &[],
+            &dotdir_exemptions(&enabled)
+        ));
     }
 
     #[test]
