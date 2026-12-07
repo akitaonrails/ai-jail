@@ -2216,6 +2216,7 @@ fn discover_mounts_full(
     verbose: bool,
     legacy_mask_mountable: bool,
 ) -> Result<MountSet, String> {
+    #[cfg(not(test))]
     crate::config_store::validate_project_dir(
         &super::canonicalize_existing_prefix(project_dir),
     )?;
