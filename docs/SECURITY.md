@@ -54,6 +54,7 @@ default, not an oversight.
 | macOS runtime PTYs | n/a | off | `--allow-pty` grants `file-read*`/`file-write*`/`file-ioctl` over `^/dev/ttys[0-9]+$` so a process can open PTY slave nodes it allocates at runtime (issue #209). SBPL cannot scope the rule to the sandbox's own process tree, so it is path-scoped and also covers the user's other terminals, including `TIOCSTI`/write — the surface advisory GHSA-w976-gw52-hvx2 #4 removed from the default. It is still far narrower than the only previous workaround, `rw_maps = ["/dev"]`, which makes every device node writable. Off by default and dropped under `--lockdown`. |
 | macOS loopback listen | n/a | off | `--allow-loopback-listen` adds `network-bind`/`network-inbound` scoped to `localhost` under filtered egress, so a sandboxed process can run a local server on `127.0.0.1` without `--network` dropping egress filtering (issue #213). Seatbelt shares the host network stack, so this binds the host's loopback. Off by default and dropped under `--lockdown`. |
 | Linked-worktree metadata | off | off | `--worktree` exposes validated worktree metadata read-write so git can write objects and refs; the common dir may sit outside the project. `--lockdown` keeps it read-only. |
+| Git metadata protection | off | off | `--protect-git-metadata` (`protect_git_metadata = true`; `--no-protect-git-metadata` in trusted layers) denies writes to `.git/hooks`, `.git/config`, `config.worktree`, and `.gitmodules` inside the writable project (and validated worktree metadata under `--worktree`) while keeping commits working. Monotonic restriction: untrusted project policy can enable it, never disable it. macOS regex rules also close the `.git` rename bypass; Linux read-only bind mounts stop in-place edits and replacement over mounted files, though renaming `.git` remains possible inside a writable project root. |
 | Docker | off | off | `--docker` is root-equivalent through the daemon. |
 | systemd user bus | off | n/a | `--systemd-user` can ask the host user manager to run services. |
 | Host loopback forward | off | off | `--forward-port PORT` exposes the host service on `127.0.0.1:PORT` (or `::1`) in full, under `--lockdown` too, with no allowlist, inspection or audit record; at most 256 relays at once on Linux; on macOS a Seatbelt outbound rule names the port instead of a relay. Under filtered egress, Linux always exempts loopback from the proxy environment because its isolated network namespace has no host services; macOS exempts loopback only when a forwarded port is present. Unforwarded host loopback ports stay closed. |
@@ -369,10 +370,16 @@ sandbox, when the matching git operation next runs on the host. For
 `core.fsmonitor` that is a plain `git status`, including one another tool runs
 in the background. Unlike an edited `Makefile` or `package.json`, such a change
 needs no project code to be run and does not show in `git diff`. `--lockdown`
-closes it by mounting the project read-only, and `--map .git` keeps the
+closes it by mounting the project read-only, `--map .git` keeps the
 repository read-only in a normal run at the cost of committing from inside the
-sandbox. On Linux, mapping only `.git/config` and `.git/hooks` read-only stops
-an accidental write but not a process that renames `.git` and builds a new one.
+sandbox, and `--protect-git-metadata` (`--no-protect-git-metadata` to override
+from a trusted layer) write-protects `.git/hooks`, `.git/config`,
+`config.worktree`, and `.gitmodules` while keeping `.git/objects`, `.git/refs`,
+and `index` writable for commits. On macOS, `--protect-git-metadata` uses
+Seatbelt path regexes that also cover absent files and close the `.git`
+directory-rename bypass; on Linux, mapping or binding only `.git/config` and
+`.git/hooks` read-only stops in-place edits and atomic replacement over those
+mounts, but not a process that renames `.git` and builds a new one.
 If a session did something you did not expect, read `.git/config` and list
 `.git/hooks` with plain file tools before running git on the host —
 `git config --list` itself starts the configured pager.

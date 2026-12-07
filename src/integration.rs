@@ -240,6 +240,9 @@ impl StatusReport {
                 restricted.push(name.into());
             }
         }
+        if config.protect_git_metadata_enabled() {
+            restricted.push("git_metadata_write_protected".into());
+        }
         let pending = requests
             .pending(approved)
             .into_iter()
