@@ -259,7 +259,10 @@ impl<'a> IoLoop<'a> {
             init_rows,
             init_cols,
             resize_redraw_key,
-            osc: OscForwarder::new(terminal_passthrough, terminal_appearance),
+            osc: OscForwarder::new(
+                terminal_passthrough,
+                terminal_appearance && !terminal_passthrough,
+            ),
             terminal_passthrough,
             appearance: TerminalAppearance::new(
                 terminal_appearance && !terminal_passthrough,
@@ -1620,7 +1623,10 @@ impl OscForwarder {
             state: OscState::Ground,
             buf: Vec::new(),
             passthrough,
-            appearance,
+            // Passthrough is the broader opt-in; keeping the narrow DCS
+            // appearance filter active alongside it swallows tmux-wrapped
+            // OSC 52 clipboard writes on the alternate screen (#274).
+            appearance: appearance && !passthrough,
             appearance_query_sent: false,
         }
     }
@@ -2850,6 +2856,38 @@ mod tests {
         assert!(
             !out.windows(4).any(|w| w == b"11;?" || w == b"52;c"),
             "{out:?}"
+        );
+    }
+
+    #[test]
+    fn passthrough_with_appearance_does_not_drop_tmux_wrapped_osc52() {
+        // Regression for #274: enabling terminal_appearance alongside
+        // terminal_passthrough must not activate the narrow DCS filter that
+        // drops tmux-wrapped OSC 52 clipboard writes on the alt screen.
+        let tmux_osc52 = b"\x1bPtmux;\x1b\x1b]52;c;ZGF0YQ==\x07\x1b\\";
+        let expected_osc52 = b"\x1b]52;c;ZGF0YQ==\x07";
+
+        let alt_both = rendered_appearance(
+            true,
+            true,
+            &[b"\x1b[?1049h", &tmux_osc52[..11], &tmux_osc52[11..]],
+        );
+        assert!(
+            alt_both
+                .windows(expected_osc52.len())
+                .any(|w| w == expected_osc52),
+            "alt-screen passthrough+appearance dropped tmux OSC 52: {alt_both:?}"
+        );
+
+        let primary_both = rendered_appearance(true, true, &[tmux_osc52]);
+        assert_eq!(primary_both, tmux_osc52);
+
+        // Negative control: appearance alone still blocks OSC 52.
+        let appearance_only =
+            rendered_appearance(false, true, &[b"\x1b[?1049h", tmux_osc52]);
+        assert!(
+            !appearance_only.windows(4).any(|w| w == b"52;c"),
+            "{appearance_only:?}"
         );
     }
 
