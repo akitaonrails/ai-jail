@@ -568,7 +568,7 @@ fn api_grant(harness: &str, hosts: &[&str], saved: Option<bool>) -> GrantSpec {
     let host_list = hosts.join(", ");
     GrantSpec {
         resource: format!("TCP connections to {host_list} and their subdomains"),
-        access: "Connect to any requested TCP port through the filtered proxy".into(),
+        access: "Connect on TCP ports 443 and 80 through the filtered proxy".into(),
         process: process_label(harness),
         duration: duration(saved),
         scope: "Public addresses for this hostname; private and loopback addresses stay blocked".into(),
@@ -805,7 +805,7 @@ fn dependency_grant(harness: &str, saved: Option<bool>) -> GrantSpec {
             "Jail-owned dependency caches and filtered connections to {}",
             crate::sandbox::TOOLCHAIN_REGISTRY_HOSTS.join(", ")
         ),
-        access: "Read toolchain binaries, write isolated caches, and connect to the named hosts".into(),
+        access: "Read toolchain binaries, write isolated caches, and connect to the named hosts on TCP ports 443 and 80".into(),
         process: process_label(harness),
         duration: format!("{}; jail-owned caches persist across runs", duration(saved)),
         scope: "Jail-owned caches and the listed public hostnames plus their subdomains".into(),
@@ -1259,17 +1259,30 @@ impl PreparedWrapperRequest {
     }
 }
 
+pub(crate) fn wrapper_host_entry(
+    request: &crate::integration::RequestApproval,
+) -> String {
+    match request.port {
+        Some(port) if request.value.parse::<std::net::Ipv6Addr>().is_ok() => {
+            format!("[{}]:{port}", request.value)
+        }
+        Some(port) => format!("{}:{port}", request.value),
+        None => request.value.clone(),
+    }
+}
+
 pub(crate) fn revoke_wrapper_request(
     selection: &mut Selection,
     request: &crate::integration::RequestApproval,
 ) {
+    let host_entry = wrapper_host_entry(request);
     match request.kind.as_str() {
         "host" => selection
             .requested_hosts
-            .retain(|value| value != &request.value),
+            .retain(|value| value != &host_entry && value != &request.value),
         "private_host" => selection
             .requested_private_hosts
-            .retain(|value| value != &request.value),
+            .retain(|value| value != &host_entry && value != &request.value),
         "env" => remove_env_name(selection, &request.value),
         "secret" => {
             remove_env_name(selection, &request.value);
@@ -1335,16 +1348,15 @@ pub(crate) fn prepare_wrapper_request(
     match request.kind.as_str() {
         "host" | "private_host" => {
             let private = request.kind == "private_host";
+            let entry = wrapper_host_entry(request);
             let port_note = request.port.map_or_else(
-                || "any requested TCP port".to_string(),
-                |port| format!(
-                    "any requested TCP port; the wrapper requested port {port}, but the saved host grant is not port-limited"
-                ),
+                || "TCP ports 443 and 80".to_string(),
+                |port| format!("TCP port {port} only"),
             );
             Ok(direct(GrantSpec {
                 resource: format!(
                     "TCP connections to {}",
-                    escape_control_bytes(&request.value)
+                    escape_control_bytes(&entry)
                 ),
                 access: if private {
                     "Connect through the filtered proxy, including private address ranges"
@@ -1418,10 +1430,14 @@ pub(crate) fn apply_wrapper_request(
     }
     let request = prepared.approval();
     match request.kind.as_str() {
-        "host" => push_unique(&mut selection.requested_hosts, &request.value),
-        "private_host" => {
-            push_unique(&mut selection.requested_private_hosts, &request.value)
-        }
+        "host" => push_unique(
+            &mut selection.requested_hosts,
+            &wrapper_host_entry(request),
+        ),
+        "private_host" => push_unique(
+            &mut selection.requested_private_hosts,
+            &wrapper_host_entry(request),
+        ),
         "env" => apply_env_name(selection, request.value.clone()),
         "secret" => {
             apply_env_name(selection, request.value.clone());
@@ -3499,7 +3515,7 @@ mod tests {
         };
         apply_wrapper_request(&mut selection, &secret);
         let profile = selection.profile_for(&["claude".into()]);
-        assert_eq!(profile.grants.allow_private_hosts, ["192.168.0.90"]);
+        assert_eq!(profile.grants.allow_private_hosts, ["192.168.0.90:49374"]);
         assert_eq!(
             profile.grants.secret_hosts.get("AI_MEMORY_AUTH_TOKEN"),
             Some(&"192.168.0.90".into())
