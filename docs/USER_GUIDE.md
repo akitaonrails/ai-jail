@@ -483,6 +483,15 @@ letting `sandbox-exec` fail with `sandbox_apply: Operation not permitted`. Run
 ai-jail from an unsandboxed shell, or disable the outer sandbox. `--dry-run`
 only warns and still prints the profile. Linux is unaffected.
 
+## Starting directory
+
+Start ai-jail from a project directory. Launching from `/`, `$HOME` (or an
+ancestor of `$HOME`), or a system root such as `/proc`, `/dev`, `/tmp`, `/run`,
+`/sys`, `/etc`, `/usr`, or `/var` is refused so the recursive project mount
+cannot shadow the sandbox's isolated pseudo-filesystems, private `/tmp`, or
+home-directory protections. Subdirectories inside `$HOME` or `/tmp` (for example
+`~/Projects/app` or `/tmp/scratch-repo`) work normally.
+
 ## Linked worktrees
 
 By default the saved policy is keyed by the canonical path of the directory

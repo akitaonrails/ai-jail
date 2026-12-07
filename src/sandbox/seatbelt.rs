@@ -438,6 +438,10 @@ fn generate_sbpl_profile_for_tty(
     sandbox_tty: Option<&Path>,
     proxy_port: Option<u16>,
 ) -> Result<String, String> {
+    #[cfg(not(test))]
+    crate::config_store::validate_project_dir(&canonicalize_or_keep(
+        project_dir,
+    ))?;
     let lockdown = config.lockdown_enabled();
     let exempt = super::dotdir_exemptions(config);
     let agent_state = agent_state_paths(config);
