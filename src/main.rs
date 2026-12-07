@@ -323,6 +323,8 @@ fn validate_network_flags(config: &config::Config) -> Result<(), String> {
     if !config.allow_tcp_ports().is_empty() {
         return Err("--allow-tcp-port is disabled (UDP cannot be isolated); use --allow-host for filtered egress instead".into());
     }
+    proxy::validate_allowlist(config.allow_hosts())?;
+    proxy::validate_allowlist(config.allow_private_hosts())?;
     if config.network_enabled() && config.has_filtered_hosts() {
         return Err("--network and --allow-host/--allow-private-host are mutually exclusive: filtered egress and unrestricted network cannot be combined".into());
     }
