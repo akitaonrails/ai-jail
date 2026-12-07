@@ -6168,6 +6168,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(home);
     }
 
+    #[test]
+    fn no_private_home_with_docker_config_does_not_mount_whole_docker_dir() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let home = std::env::temp_dir().join(format!(
+            "ai-jail-bwrap-docker-config-home-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        let docker_dir = home.join(".docker");
+        std::fs::create_dir_all(&docker_dir).unwrap();
+        std::fs::write(docker_dir.join("config.json"), "{}\n").unwrap();
+        std::fs::write(docker_dir.join("key.pem"), "secret\n").unwrap();
+
+        let _home = EnvVarGuard::set("HOME", &home);
+        let config = Config {
+            private_home: Some(false),
+            docker_config: Some(true),
+            ..Config::default()
+        };
+        let exempt = super::super::dotdir_exemptions(&config);
+        let mounts =
+            discover_home_dotfiles_full(&config, false, &exempt, false, false);
+
+        assert!(
+            !mounts.iter().any(|m| m.dest() == docker_dir),
+            "--no-private-home --docker-config must not bind the whole \
+             ~/.docker directory: {mounts:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     /// Index of the first exact `[flag, src, dest]` triple in the args.
     fn mount_arg_index(
         args: &[String],
