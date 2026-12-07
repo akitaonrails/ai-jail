@@ -194,10 +194,34 @@ impl ConfirmDialog {
         self.confirm_selected
     }
 
+    #[cfg(test)]
+    pub(super) fn message(&self) -> &str {
+        &self.message
+    }
+
+    #[cfg(test)]
+    pub(super) fn confirm_label(&self) -> &str {
+        &self.confirm_label
+    }
+
     pub(super) fn render(&self, frame: &mut Frame, use_color: bool) {
         let outer = frame.area();
         let width = outer.width.saturating_sub(8).clamp(44, 76);
-        let height = 10.min(outer.height.saturating_sub(4)).max(7);
+        let inner_width = width.saturating_sub(2).max(1) as usize;
+        let message_lines: usize = self
+            .message
+            .split('\n')
+            .map(|line| {
+                if line.is_empty() {
+                    1
+                } else {
+                    line.chars().count().div_ceil(inner_width)
+                }
+            })
+            .sum();
+        let wanted_height =
+            (message_lines.saturating_add(6) as u16).clamp(10, 22);
+        let height = wanted_height.min(outer.height.saturating_sub(2)).max(7);
         let area = Rect::new(
             outer.x + outer.width.saturating_sub(width) / 2,
             outer.y + outer.height.saturating_sub(height) / 2,
@@ -221,24 +245,24 @@ impl ConfirmDialog {
         } else {
             danger
         };
+        let mut lines: Vec<Line<'_>> =
+            self.message.split('\n').map(Line::from).collect();
+        lines.extend([
+            Line::from(""),
+            Line::from(vec![
+                Span::styled("  Cancel  ", cancel_style),
+                Span::raw("     "),
+                Span::styled(
+                    format!("  {}  ", self.confirm_label),
+                    confirm_style,
+                ),
+            ]),
+            Line::from(""),
+            Line::from("←/→ or Tab choose  •  Enter select  •  Esc cancel"),
+        ]);
         frame.render_widget(Clear, area);
         frame.render_widget(
-            Paragraph::new(vec![
-                Line::from(self.message.clone()),
-                Line::from(""),
-                Line::from(vec![
-                    Span::styled("  Cancel  ", cancel_style),
-                    Span::raw("     "),
-                    Span::styled(
-                        format!("  {}  ", self.confirm_label),
-                        confirm_style,
-                    ),
-                ]),
-                Line::from(""),
-                Line::from("←/→ or Tab choose  •  Enter select  •  Esc cancel"),
-            ])
-            .wrap(Wrap { trim: true })
-            .block(
+            Paragraph::new(lines).wrap(Wrap { trim: true }).block(
                 Block::default()
                     .title(format!(" {} ", self.title))
                     .borders(Borders::ALL)

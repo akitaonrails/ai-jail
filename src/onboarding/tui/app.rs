@@ -414,6 +414,7 @@ pub(super) struct App<'a> {
     pub(super) protection_focus: bool,
     pub(super) protection_selected: usize,
     github_open_confirmed: bool,
+    external_network_conflicts: Vec<String>,
     initial_selection: Selection,
     initial_approved_wrapper_requests: Vec<RequestApproval>,
 }
@@ -471,6 +472,7 @@ impl<'a> App<'a> {
             protection_focus: false,
             protection_selected: 0,
             github_open_confirmed,
+            external_network_conflicts: Vec::new(),
             initial_selection,
             initial_approved_wrapper_requests,
         }
@@ -541,6 +543,12 @@ impl<'a> App<'a> {
     pub(super) fn set_profile_path(&mut self, path: &Path) {
         self.profile_path = safe_path(path)
             .unwrap_or_else(|_| "[invalid profile path refused]".into());
+    }
+    pub(super) fn set_external_network_conflicts(
+        &mut self,
+        conflicts: Vec<String>,
+    ) {
+        self.external_network_conflicts = conflicts;
     }
     pub(super) fn selected_capability(&self) -> CapabilityId {
         CapabilityId::ALL[self.selected]
@@ -646,6 +654,14 @@ impl<'a> App<'a> {
             for (name, host) in &self.selection.requested_secrets {
                 parts.push("--secret".into());
                 parts.push(quote(&format!("{name}={host}"), display_safe));
+            }
+            for port in &self.selection.forward_ports {
+                parts.push("--forward-port".into());
+                parts.push(port.to_string());
+            }
+            for port in &self.selection.publish_ports {
+                parts.push("--publish-port".into());
+                parts.push(port.to_string());
             }
         }
         for name in &self.selection.env_names {
@@ -842,10 +858,29 @@ impl<'a> App<'a> {
                 "OPEN access\n{} and its child processes can control the host Docker or Podman daemon through its Unix socket.\n\nScope\nEvery container, image, volume, network, and host path that daemon can access.\n\nRisk\nThe process can mount host paths or start privileged containers, effectively bypassing the jail. Rootless engines reduce privilege but still expose the daemon user's authority.\n\n{saved}",
                 self.harness
             ),
-            CapabilityId::UnrestrictedNetwork => format!(
-                "OPEN access\n{} and its child processes can connect to any public, private, or local-network destination.\n\nWhen closed\nSelected model APIs and package registries may still work through filtered access. Fully closed blocks all destinations.\n\nRisk\nAny readable jail data can be sent to any reachable service.\n\n{saved}",
-                self.harness
-            ),
+            CapabilityId::UnrestrictedNetwork => {
+                let mut text = format!(
+                    "OPEN access\n{} and its child processes can connect to any public, private, or local-network destination.\n\nWhen closed\nSelected model APIs and package registries may still work through filtered access. Fully closed blocks all destinations.\n\nRisk\nAny readable jail data can be sent to any reachable service.",
+                    self.harness
+                );
+                let project_conflicts =
+                    self.selection.project_network_conflicts();
+                let unresolved = self.unresolved_network_conflicts();
+                if !project_conflicts.is_empty() {
+                    text.push_str(&format!(
+                        "\n\nSaved project conflicts (cleared if confirmed)\n{}",
+                        project_conflicts.join("\n")
+                    ));
+                }
+                if !unresolved.is_empty() {
+                    text.push_str(&format!(
+                        "\n\nInherited or proxy-dependent conflicts (stay enforced)\n{}",
+                        unresolved.join("\n")
+                    ));
+                }
+                text.push_str(&format!("\n\n{saved}"));
+                text
+            }
             CapabilityId::Loopback => format!(
                 "OPEN access — macOS only\n{} and its child processes can connect to every service and port on the host's localhost interface.\n\nRisk\nLocal services may trust localhost and have no authentication. Prefer one forwarded port when possible.\n\n{saved}",
                 self.harness
@@ -966,6 +1001,8 @@ impl<'a> App<'a> {
             || !self.selection.requested_hosts.is_empty()
             || !self.selection.requested_private_hosts.is_empty()
             || !self.selection.requested_secrets.is_empty()
+            || !self.selection.forward_ports.is_empty()
+            || !self.selection.publish_ports.is_empty()
             || self.selection.restricted_ssh.is_some()
             || self.selection.additional.any_enabled()
             || !self.approved_wrapper_requests.is_empty()
@@ -1829,15 +1866,25 @@ impl<'a> App<'a> {
             }
             Risk::Open => {
                 self.feedback.clear();
-                self.confirmation = Some(ConfirmMode::Open {
-                    capability: c,
-                    dialog: ConfirmDialog::new(
-                        "Open this boundary?",
+                let (message, confirm_label) = if c
+                    == CapabilityId::UnrestrictedNetwork
+                {
+                    self.unrestricted_network_dialog_content()
+                } else {
+                    (
                         format!(
                             "{} removes an important isolation boundary. The resulting OPEN state remains visible in the access list.",
                             c.label()
                         ),
                         "Enable OPEN access",
+                    )
+                };
+                self.confirmation = Some(ConfirmMode::Open {
+                    capability: c,
+                    dialog: ConfirmDialog::new(
+                        "Open this boundary?",
+                        message,
+                        confirm_label,
                     ),
                 });
             }
@@ -1855,11 +1902,31 @@ impl<'a> App<'a> {
                 mut dialog,
             } => match dialog.handle_key(code) {
                 DialogAction::Confirm => {
-                    self.set_enabled(capability, true);
-                    if capability == CapabilityId::FullGithub {
-                        self.github_open_confirmed = true;
+                    if capability == CapabilityId::UnrestrictedNetwork {
+                        let cleared = !self
+                            .selection
+                            .project_network_conflicts()
+                            .is_empty();
+                        self.selection.clear_project_network_conflicts();
+                        self.set_enabled(capability, true);
+                        let unresolved = self.unresolved_network_conflicts();
+                        self.feedback = if !unresolved.is_empty() {
+                            format!(
+                                "OPEN grant enabled; conflict remains enforced: {}.",
+                                unresolved.join("; ")
+                            )
+                        } else if cleared {
+                            "OPEN grant enabled; conflicting project network settings cleared.".into()
+                        } else {
+                            "OPEN grant enabled.".into()
+                        };
+                    } else {
+                        self.set_enabled(capability, true);
+                        if capability == CapabilityId::FullGithub {
+                            self.github_open_confirmed = true;
+                        }
+                        self.feedback = "OPEN grant enabled.".into();
                     }
-                    self.feedback = "OPEN grant enabled.".into();
                 }
                 DialogAction::Cancel => {
                     self.feedback = "Kept CLOSED.".into();
@@ -1987,6 +2054,37 @@ impl<'a> App<'a> {
     fn reset_detail(&mut self) {
         self.detail_scroll = 0;
         self.feedback.clear();
+    }
+
+    fn unresolved_network_conflicts(&self) -> Vec<String> {
+        let mut conflicts = self.selection.retained_proxy_conflicts();
+        conflicts.extend(self.external_network_conflicts.iter().cloned());
+        conflicts
+    }
+
+    fn unrestricted_network_dialog_content(&self) -> (String, &'static str) {
+        let mut message = format!(
+            "{} removes an important isolation boundary. The resulting OPEN state remains visible in the access list.",
+            CapabilityId::UnrestrictedNetwork.label()
+        );
+        let project_conflicts = self.selection.project_network_conflicts();
+        let unresolved = self.unresolved_network_conflicts();
+        let confirm_label = if project_conflicts.is_empty() {
+            "Enable OPEN access"
+        } else {
+            message.push_str(&format!(
+                "\n\nSaved project settings cleared on confirm: {}. Cancel leaves saved settings intact.",
+                project_conflicts.join(", ")
+            ));
+            "Clear & enable OPEN"
+        };
+        if !unresolved.is_empty() {
+            message.push_str(&format!(
+                "\n\nConflicts kept enforced at save/launch: {}.",
+                unresolved.join("; ")
+            ));
+        }
+        (message, confirm_label)
     }
 }
 
@@ -2829,5 +2927,154 @@ mod tests {
             destinations: Vec::new(),
         }));
         assert!(!a.selection.ssh);
+    }
+
+    #[test]
+    fn unrestricted_network_cancel_preserves_saved_hosts_and_forwards() {
+        let mut s = Selection {
+            requested_hosts: vec!["api.example.com".into()],
+            requested_private_hosts: vec!["192.168.0.90:49374".into()],
+            forward_ports: vec![49374],
+            ..Selection::default()
+        };
+        let expected = s.clone();
+        let mut a = app(&mut s);
+
+        let detail = a.detail(CapabilityId::UnrestrictedNetwork);
+        assert!(detail.contains("api.example.com"), "{detail}");
+        assert!(detail.contains("49374"), "{detail}");
+
+        assert_eq!(a.handle_key(KeyCode::Char('6')), Transition::Stay);
+        let Some(ConfirmMode::Open {
+            capability: CapabilityId::UnrestrictedNetwork,
+            dialog,
+        }) = &a.confirmation
+        else {
+            panic!("expected UnrestrictedNetwork dialog");
+        };
+        assert!(dialog.message().contains("allow_hosts (api.example.com)"));
+        assert!(
+            dialog
+                .message()
+                .contains("allow_private_hosts (192.168.0.90:49374)")
+        );
+        assert!(dialog.message().contains("forward_ports (49374)"));
+        assert_eq!(dialog.confirm_label(), "Clear & enable OPEN");
+
+        // Default focus is Cancel: pressing Enter cancels and preserves grants.
+        assert_eq!(a.handle_key(KeyCode::Enter), Transition::Stay);
+        assert!(a.confirmation.is_none());
+        assert!(!a.selection.unrestricted_network);
+        assert_eq!(*a.selection, expected);
+    }
+
+    #[test]
+    fn unrestricted_network_confirm_clears_project_conflicts_and_launches_cleanly()
+     {
+        let mut s = Selection {
+            api_access: true,
+            requested_hosts: vec!["api.example.com".into()],
+            requested_private_hosts: vec!["192.168.0.90:49374".into()],
+            forward_ports: vec![49374],
+            publish_ports: vec![3000],
+            ..Selection::default()
+        };
+        let mut a = app(&mut s);
+        a.handle_key(KeyCode::Char('6'));
+        a.handle_key(KeyCode::Tab);
+        a.handle_key(KeyCode::Enter);
+
+        assert!(a.selection.unrestricted_network);
+        assert!(a.selection.requested_hosts.is_empty());
+        assert!(a.selection.requested_private_hosts.is_empty());
+        assert!(a.selection.forward_ports.is_empty());
+        assert!(a.selection.publish_ports.is_empty());
+        assert!(
+            a.feedback
+                .contains("conflicting project network settings cleared")
+        );
+
+        let grants = a.selection.grants("claude");
+        assert_eq!(grants.network, Some(true));
+        assert!(grants.allow_hosts.is_empty());
+        assert!(grants.allow_private_hosts.is_empty());
+        assert!(grants.forward_ports.is_empty());
+        assert!(grants.publish_ports.is_empty());
+        assert_eq!(crate::validate_network_flags(&grants), Ok(()));
+    }
+
+    #[test]
+    fn unrestricted_network_surfaces_global_cli_and_proxy_secret_conflicts() {
+        let mut secrets = std::collections::BTreeMap::new();
+        secrets.insert("API_TOKEN".into(), "api.example.com".into());
+        let mut s = Selection {
+            requested_hosts: vec!["api.example.com".into()],
+            requested_secrets: secrets.clone(),
+            ..Selection::default()
+        };
+        let global = crate::config::Config {
+            allow_hosts: vec!["corp.example".into()],
+            ..crate::config::Config::default()
+        };
+        let cli = crate::cli::CliArgs {
+            forward_ports: vec![8080],
+            ..crate::cli::CliArgs::default()
+        };
+        let constraints = crate::config::Config {
+            lockdown: Some(true),
+            ..crate::config::Config::default()
+        };
+        let root = std::env::temp_dir()
+            .join(format!("ai-jail-tui-net-conflict-{}", std::process::id()));
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let store =
+            crate::config_store::StorePaths::discover(&project).unwrap();
+        let external = crate::onboarding::external_network_conflicts(
+            &crate::onboarding::EffectiveContext {
+                global: &global,
+                cli: &cli,
+                constraints: &constraints,
+                trusted_constraints: true,
+                approved_env_names: &[],
+                restricted_ssh: None,
+                requests: &RequestSet::default(),
+                approved_wrapper_requests: &[],
+                store: &store,
+            },
+        );
+
+        let mut a = app(&mut s);
+        a.set_external_network_conflicts(external);
+        a.handle_key(KeyCode::Char('6'));
+        let Some(ConfirmMode::Open { dialog, .. }) = &a.confirmation else {
+            panic!("expected UnrestrictedNetwork dialog");
+        };
+        assert!(
+            dialog
+                .message()
+                .contains("project saved secret_hosts (API_TOKEN)")
+        );
+        assert!(
+            dialog
+                .message()
+                .contains("global config: allow_hosts (corp.example)")
+        );
+        assert!(dialog.message().contains("CLI: --forward-port (8080)"));
+        assert!(
+            dialog
+                .message()
+                .contains("project constraints: lockdown = true")
+        );
+
+        // Confirming clears clearable project hosts, but keeps proxy-dependent
+        // secret_hosts and reports the remaining enforced conflict.
+        a.handle_key(KeyCode::Tab);
+        a.handle_key(KeyCode::Enter);
+        assert!(a.selection.requested_hosts.is_empty());
+        assert_eq!(a.selection.requested_secrets, secrets);
+        assert!(a.feedback.contains("conflict remains enforced"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
