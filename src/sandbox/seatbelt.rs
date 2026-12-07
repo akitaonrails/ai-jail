@@ -4102,7 +4102,7 @@ mod tests {
     fn read_paths_include_project() {
         let project = PathBuf::from("/tmp/test-project");
         let paths = macos_read_paths(&Config::default(), &project);
-        assert!(paths.contains(&project));
+        assert!(paths.contains(&canonicalize_or_keep(&project)));
     }
 
     #[test]
