@@ -546,6 +546,20 @@ each needs a cgroup the user does not own:
 processes of the same user do not count against the sandbox's limit
 (`tests/rlimit_values.rs` checks it).
 
+### Protecting `.git/hooks` and `.git/config`: `--protect-git-metadata`
+
+Inside a normal writable project, `.git/` is writable so the agent can stage
+and commit changes. Pass `--protect-git-metadata` (or set
+`protect_git_metadata = true` in `~/.config/ai-jail/config.toml`, or enable
+`Protect .git hooks & config` in **Additional capabilities**; override for a
+trusted maintenance launch with `--no-protect-git-metadata`) to deny writes to
+`.git/hooks`, `.git/config`, `config.worktree`, and `.gitmodules` while keeping
+objects, refs, and the index writable for commits. Untrusted project policy can
+turn this restriction on, never off. On macOS, Seatbelt path regexes also cover
+absent files and `.git` directory renames; on Linux, read-only bind mounts
+block in-place edits and replacement over the mounted paths (use `--ro-map .git`
+or `--lockdown` when untrusted code must not rename `.git`).
+
 ### Dev toolchains
 
 `--toolchains` / `--no-toolchains` (on by default, **Linux only** — macOS

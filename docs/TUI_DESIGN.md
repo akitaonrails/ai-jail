@@ -131,6 +131,13 @@ The interface is dense, restrained, and optimized for careful review.
   Reviewed disabled choices persist as constraints; the CLI preview names
   `--terminal-appearance` or `--no-terminal-appearance`. The complete
   effective-access review names enabled and closed terminal-appearance states.
+- `Protect .git hooks & config` is an ALLOWED, default-off Additional
+  restriction (`--protect-git-metadata` / `--no-protect-git-metadata`,
+  `protect_git_metadata = true`) that blocks writes to `.git/hooks`,
+  `.git/config`, and `.gitmodules` inside the writable project while keeping
+  normal commits working. Leaving it unchecked in onboarding does not override
+  a global `protect_git_metadata = true` policy; when active, the complete
+  effective-access review reports `Git metadata protection: ENABLED`.
 
 ## Directory chooser
 

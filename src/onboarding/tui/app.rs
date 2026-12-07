@@ -683,6 +683,7 @@ impl<'a> App<'a> {
         };
         enabled_flag(additional.share_host_home, "--no-private-home");
         enabled_flag(additional.lockdown, "--lockdown");
+        enabled_flag(additional.protect_git_metadata, "--protect-git-metadata");
         enabled_flag(additional.systemd_user, "--systemd-user");
         enabled_flag(additional.gpu, "--gpu");
         enabled_flag(additional.tailscale, "--tailscale");

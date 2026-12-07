@@ -1532,6 +1532,7 @@ enum DirectionalAuthority {
     Pictures,
     PrivateHome,
     Lockdown,
+    ProtectGitMetadata,
     Landlock,
     Seccomp,
     Rlimits,
@@ -1695,6 +1696,11 @@ const CONFIG_FIELD_POLICY: &[ConfigFieldPolicy] = &[
     directional_policy!("browser_profile", BrowserProfile, "browser-profile"),
     directional_policy!("private_home", PrivateHome, "host-home"),
     directional_policy!("lockdown", Lockdown, "disable-lockdown"),
+    directional_policy!(
+        "protect_git_metadata",
+        ProtectGitMetadata,
+        "disable-git-metadata-protection"
+    ),
     directional_policy!("no_landlock", Landlock, "disable-landlock"),
     excluded_policy!("no_status_bar", Preference),
     excluded_policy!("status_bar_style", Preference),
@@ -1800,6 +1806,10 @@ impl DirectionalAuthority {
             }
             Self::Lockdown => {
                 c.lockdown == Some(false) && b.lockdown == Some(true)
+            }
+            Self::ProtectGitMetadata => {
+                c.protect_git_metadata == Some(false)
+                    && b.protect_git_metadata == Some(true)
             }
             Self::Landlock => {
                 c.no_landlock == Some(true) && b.no_landlock != Some(true)
@@ -2718,6 +2728,7 @@ mod tests {
             pictures: Some(false),
             private_home: Some(true),
             lockdown: Some(true),
+            protect_git_metadata: Some(true),
             no_landlock: Some(false),
             no_seccomp: Some(false),
             no_rlimits: Some(false),
@@ -2763,6 +2774,7 @@ mod tests {
             pictures: Some(true),
             private_home: Some(false),
             lockdown: Some(false),
+            protect_git_metadata: Some(false),
             no_landlock: Some(true),
             no_seccomp: Some(true),
             no_rlimits: Some(true),

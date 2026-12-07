@@ -492,6 +492,24 @@ cannot shadow the sandbox's isolated pseudo-filesystems, private `/tmp`, or
 home-directory protections. Subdirectories inside `$HOME` or `/tmp` (for example
 `~/Projects/app` or `/tmp/scratch-repo`) work normally.
 
+## Protecting Git hooks and config
+
+By default the writable project directory includes `.git/`, so an agent could
+edit `.git/hooks/`, `.git/config`, or `.gitmodules`. Enable `Protect .git hooks
+& config` in **Additional capabilities**, pass `--protect-git-metadata`, or set
+`protect_git_metadata = true` in `~/.config/ai-jail/config.toml` (or in project
+constraints) to deny writes to `.git/hooks`, `.git/config`, `config.worktree`,
+and `.gitmodules` (plus linked-worktree metadata under `--worktree`) while
+keeping `.git/objects`, `.git/refs`, `HEAD`, and `index` writable for normal
+commits. Pass `--no-protect-git-metadata` on the CLI (or
+`protect_git_metadata = false` in trusted config) to turn it off for a trusted
+maintenance session; untrusted project policy can enable the restriction, never
+disable a global `protect_git_metadata = true`. On macOS, Seatbelt regex rules
+also cover absent paths and close the `.git` rename bypass; on Linux, read-only
+bind mounts stop in-place edits and file replacement, though a process with
+project-root write access can still rename `.git` and create a new one (use
+`--ro-map .git` or `--lockdown` when untrusted code must not touch `.git` at all).
+
 ## Linked worktrees
 
 By default the saved policy is keyed by the canonical path of the directory

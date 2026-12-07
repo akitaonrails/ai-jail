@@ -60,8 +60,13 @@ verified_by = [
   "onboarding::tests::tui_container_and_additional_choices_map_to_the_same_config_fields_as_cli",
   "onboarding::tests::every_additional_tui_choice_round_trips_through_config",
   "onboarding::tests::terminal_appearance_is_opt_in_and_reviewed_false_is_a_constraint",
+  "onboarding::tui::additional::tests::protect_git_metadata_capability_and_documented_surfaces_cannot_drift",
 ]
-guide_sections = ["What the screen shows", "Capability review"]
+guide_sections = [
+  "What the screen shows",
+  "Capability review",
+  "Protecting Git hooks and config",
+]
 
 [[claim]]
 message_ids = ["AJ-ENV-001", "AJ-ENV-002"]

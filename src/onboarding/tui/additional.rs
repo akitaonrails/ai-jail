@@ -4,6 +4,7 @@ use super::super::{AdditionalSelection, Risk};
 pub(super) enum Capability {
     ShareHostHome,
     Lockdown,
+    ProtectGitMetadata,
     SystemdUser,
     Gpu,
     Tailscale,
@@ -31,9 +32,10 @@ pub(super) enum Capability {
 }
 
 impl Capability {
-    const ALL: [Self; 26] = [
+    const ALL: [Self; 27] = [
         Self::ShareHostHome,
         Self::Lockdown,
+        Self::ProtectGitMetadata,
         Self::SystemdUser,
         Self::Gpu,
         Self::Tailscale,
@@ -89,6 +91,7 @@ impl Capability {
         match self {
             Self::ShareHostHome => "Entire host home directory",
             Self::Lockdown => "Lockdown mode",
+            Self::ProtectGitMetadata => "Protect .git hooks & config",
             Self::SystemdUser => "systemd user manager",
             Self::Gpu => "GPU devices",
             Self::Tailscale => "Host Tailscale identity",
@@ -119,6 +122,7 @@ impl Capability {
     pub(super) const fn risk(self) -> Risk {
         match self {
             Self::Lockdown
+            | Self::ProtectGitMetadata
             | Self::TerminalAppearance
             | Self::MacosChromium
             | Self::MacosTrustd
@@ -134,6 +138,7 @@ impl Capability {
         match self {
             Self::ShareHostHome => s.share_host_home,
             Self::Lockdown => s.lockdown,
+            Self::ProtectGitMetadata => s.protect_git_metadata,
             Self::SystemdUser => s.systemd_user,
             Self::Gpu => s.gpu,
             Self::Tailscale => s.tailscale,
@@ -165,6 +170,7 @@ impl Capability {
         match self {
             Self::ShareHostHome => s.share_host_home = value,
             Self::Lockdown => s.lockdown = value,
+            Self::ProtectGitMetadata => s.protect_git_metadata = value,
             Self::SystemdUser => s.systemd_user = value,
             Self::Gpu => s.gpu = value,
             Self::Tailscale => s.tailscale = value,
@@ -199,6 +205,9 @@ impl Capability {
             }
             Self::Lockdown => {
                 "Restricts\nRemoves optional host integration and keeps writable access narrow.\n\nNote\nThis can override other enabled choices. The resulting state remains visible in this screen."
+            }
+            Self::ProtectGitMetadata => {
+                "Restricts\nBlocks writes to .git/hooks, .git/config, and .gitmodules inside the writable project while keeping commits working.\n\nNote\nmacOS blocks path creation and .git renames; Linux read-only binds protect in-place edits and file replacement, though a process can still rename .git."
             }
             Self::SystemdUser => {
                 "Allows\nRequests to your host systemd user manager.\n\nRisk\nThe harness may start or change services as your host user."
@@ -282,6 +291,9 @@ impl Capability {
             }
             Self::Lockdown => {
                 "You want the strictest supported baseline and can accept reduced tool compatibility."
+            }
+            Self::ProtectGitMetadata => {
+                "The agent may create commits, without editing Git hooks, repository config, or submodule URLs."
             }
             Self::SystemdUser => {
                 "The harness must inspect, start, stop, or debug your user services."
@@ -393,7 +405,7 @@ mod tests {
 
     #[test]
     fn catalog_is_unique_and_every_detail_is_short_and_explicit() {
-        assert_eq!(Capability::ALL.len(), 26);
+        assert_eq!(Capability::ALL.len(), 27);
         let mut labels = Capability::ALL
             .into_iter()
             .map(Capability::label)
@@ -467,5 +479,34 @@ mod tests {
         }
         assert!(design.contains("effective-access review names"));
         assert!(guide.contains("plain-terminal"));
+    }
+
+    #[test]
+    fn protect_git_metadata_capability_and_documented_surfaces_cannot_drift() {
+        let choice = Capability::ProtectGitMetadata;
+        assert!(Capability::available().contains(&choice));
+        assert_eq!(choice.risk(), Risk::Allowed);
+        assert!(!choice.enabled(&AdditionalSelection::default()));
+        let detail = choice.detail();
+        for boundary in [".git/hooks", ".git/config", ".gitmodules", "commits"]
+        {
+            assert!(
+                detail.contains(boundary),
+                "{boundary} missing from {detail}"
+            );
+        }
+        let parity = include_str!("../../../docs/CLI_TUI_PARITY.md");
+        let design = include_str!("../../../docs/TUI_DESIGN.md");
+        let guide = include_str!("../../../docs/USER_GUIDE.md");
+        let readme = include_str!("../../../README.md");
+        let security = include_str!("../../../docs/SECURITY.md");
+        for flag in ["--protect-git-metadata", "--no-protect-git-metadata"] {
+            assert!(parity.contains(flag), "CLI_TUI_PARITY missing {flag}");
+            assert!(design.contains(flag), "TUI_DESIGN missing {flag}");
+            assert!(guide.contains(flag), "USER_GUIDE missing {flag}");
+            assert!(readme.contains(flag), "README missing {flag}");
+            assert!(security.contains(flag), "SECURITY missing {flag}");
+        }
+        assert!(guide.contains("protect_git_metadata"));
     }
 }

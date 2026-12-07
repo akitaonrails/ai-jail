@@ -27,7 +27,7 @@ or integration rather than saved sandbox authority.
   `--request-file`
 - Additional capabilities screen:
   - Isolation posture: `--private-home`, `--no-private-home`, `--lockdown`,
-    `--no-lockdown`
+    `--no-lockdown`, `--protect-git-metadata`, `--no-protect-git-metadata`
   - Host services/devices: `--systemd-user`, `--no-systemd-user`, `--gpu`,
     `--no-gpu`, `--tailscale`, `--no-tailscale`, `--display`, `--no-display`,
     `--audio`, `--no-audio`, `--kvm`, `--no-kvm`, `--x11`, `--no-x11`,

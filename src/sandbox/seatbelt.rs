@@ -576,8 +576,9 @@ fn generate_sbpl_profile_for_tty(
         is_claude,
     );
     push_docker_section(&mut profile, docker_active(config, lockdown));
-    // This must follow all write grants, including the optional Docker socket
+    // These must follow all write grants, including the optional Docker socket
     // rule emitted above, because SBPL uses last-match-wins semantics.
+    push_git_metadata_write_denies(&mut profile, config, project_dir, lockdown);
     push_devin_installation_write_denies(
         &mut profile,
         &devin_installation_paths,
@@ -1244,6 +1245,48 @@ fn push_file_write_section(
     }
     for deny_path in deny_paths {
         push_path_rule(profile, "deny", "file-write*", deny_path);
+    }
+    profile.push('\n');
+}
+
+/// Opt-in write protection (`--protect-git-metadata`) for `.git/hooks`,
+/// `.git/config`, `config.worktree`, and `.gitmodules` inside the writable
+/// project (and any validated linked-worktree metadata directories when
+/// `--worktree` is active). Uses SBPL path regexes so not-yet-created files
+/// and a `.git` rename-and-recreate inside the project remain covered.
+fn push_git_metadata_write_denies(
+    profile: &mut String,
+    config: &Config,
+    project_dir: &Path,
+    lockdown: bool,
+) {
+    if lockdown || !config.protect_git_metadata_enabled() {
+        return;
+    }
+    let canonical_project = canonicalize_or_keep(project_dir);
+    let proj = sbpl_regex_escape(canonical_project.to_string_lossy().as_ref());
+    let proj = proj.trim_end_matches('/');
+    profile
+        .push_str("; Git metadata write protection (--protect-git-metadata)\n");
+    profile.push_str(&format!(
+        "(deny file-write*\n\
+         \x20 (regex #\"^{proj}/(.*/)?\\.git/hooks(/.*)?$\")\n\
+         \x20 (regex #\"^{proj}/(.*/)?\\.git/config(\\.worktree)?$\")\n\
+         \x20 (regex #\"^{proj}/(.*/)?\\.gitmodules$\"))\n"
+    ));
+    if let Some(worktree) =
+        super::discover_git_worktree_paths(config, project_dir, false)
+    {
+        for dir in worktree.unique_paths() {
+            let canonical_wt = canonicalize_or_keep(&dir);
+            let wt = sbpl_regex_escape(canonical_wt.to_string_lossy().as_ref());
+            let wt = wt.trim_end_matches('/');
+            profile.push_str(&format!(
+                "(deny file-write*\n\
+                 \x20 (regex #\"^{wt}/hooks(/.*)?$\")\n\
+                 \x20 (regex #\"^{wt}/config(\\.worktree)?$\"))\n"
+            ));
+        }
     }
     profile.push('\n');
 }
@@ -3631,6 +3674,89 @@ mod tests {
         assert!(deny_overlay_at > allow_at);
         assert!(profile.contains(&deny_nested_read));
         assert!(profile.contains(&deny_nested_write));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn protect_git_metadata_denies_hooks_config_and_gitmodules_while_keeping_objects_writable()
+     {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "ai-jail-seatbelt-protect-git-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let project = root.join("project");
+        std::fs::create_dir_all(project.join(".git/objects")).unwrap();
+        std::fs::create_dir_all(project.join(".git/hooks")).unwrap();
+        std::fs::write(project.join(".git/config"), "[core]\n").unwrap();
+        let _home = EnvVarGuard::set("HOME", &root);
+
+        let default_profile =
+            generate_sbpl_profile(&Config::default(), &project);
+        assert!(
+            !default_profile.contains("--protect-git-metadata"),
+            "default profile must not enable git metadata write protection"
+        );
+
+        let config = Config {
+            protect_git_metadata: Some(true),
+            ..Config::default()
+        };
+        let profile = generate_sbpl_profile(&config, &project);
+        let canonical = std::fs::canonicalize(&project).unwrap();
+        let allow_project = format!(
+            "(allow file-write* (subpath \"{}\"))",
+            sbpl_escape(canonical.to_string_lossy().as_ref())
+        );
+        let allow_at = profile.find(&allow_project).expect("project allow");
+        let deny_at = profile
+            .find("; Git metadata write protection (--protect-git-metadata)")
+            .expect("git metadata protection section");
+        assert!(deny_at > allow_at);
+
+        if Path::new("/usr/bin/sandbox-exec").is_file() && !already_sandboxed()
+        {
+            let sh = |script: &str| {
+                Command::new("/usr/bin/sandbox-exec")
+                    .arg("-p")
+                    .arg(&profile)
+                    .arg("--")
+                    .arg("/bin/sh")
+                    .arg("-c")
+                    .arg(script)
+                    .current_dir(&canonical)
+                    .output()
+                    .expect("sandbox-exec")
+                    .status
+                    .success()
+            };
+            assert!(
+                !sh("echo x > .git/hooks/pre-commit"),
+                "writing .git/hooks/pre-commit must be denied"
+            );
+            assert!(
+                !sh("echo x >> .git/config"),
+                "modifying .git/config must be denied"
+            );
+            assert!(
+                !sh("echo x > .gitmodules"),
+                "creating .gitmodules must be denied"
+            );
+            assert!(
+                !sh(
+                    "mv .git .git.bak && mkdir -p .git/hooks && echo x > .git/hooks/pre-commit"
+                ),
+                "renaming .git must not bypass Seatbelt regex protection"
+            );
+            assert!(
+                sh(
+                    "echo blob > .git/objects/probe && cat .git/config >/dev/null"
+                ),
+                ".git/objects writes and .git/config reads must still succeed"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }

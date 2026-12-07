@@ -55,6 +55,7 @@ pub(crate) struct AdditionalSelection {
     pub explicit: bool,
     pub share_host_home: bool,
     pub lockdown: bool,
+    pub protect_git_metadata: bool,
     pub systemd_user: bool,
     pub gpu: bool,
     pub tailscale: bool,
@@ -85,6 +86,7 @@ impl AdditionalSelection {
     pub(crate) fn any_enabled(&self) -> bool {
         self.share_host_home
             || self.lockdown
+            || self.protect_git_metadata
             || self.systemd_user
             || self.gpu
             || self.tailscale
@@ -116,6 +118,7 @@ impl AdditionalSelection {
             explicit: true,
             share_host_home: !config.private_home_enabled(),
             lockdown: config.lockdown_enabled(),
+            protect_git_metadata: config.protect_git_metadata_enabled(),
             systemd_user: config.systemd_user_enabled(),
             gpu: config.gpu_enabled(),
             tailscale: config.tailscale_enabled(),
@@ -149,6 +152,11 @@ impl AdditionalSelection {
             // rather than disappear as an unset field.
             config.private_home = Some(!self.share_host_home);
             config.lockdown = Some(self.lockdown);
+            // Only assert `true` from project grants so an unchosen restriction
+            // row in onboarding does not silently disable a global
+            // `protect_git_metadata = true` policy.
+            config.protect_git_metadata =
+                self.protect_git_metadata.then_some(true);
             config.systemd_user = Some(self.systemd_user);
             config.no_gpu = Some(!self.gpu);
             config.tailscale = Some(self.tailscale);
@@ -179,6 +187,7 @@ impl AdditionalSelection {
         // overriding unrelated restrictive global policy.
         config.private_home = self.share_host_home.then_some(false);
         config.lockdown = self.lockdown.then_some(true);
+        config.protect_git_metadata = self.protect_git_metadata.then_some(true);
         config.systemd_user = self.systemd_user.then_some(true);
         config.no_gpu = self.gpu.then_some(false);
         config.tailscale = self.tailscale.then_some(true);
@@ -2743,6 +2752,11 @@ pub(crate) fn render_effective_access_with_profile(
             escape_control_bytes(name)
         ));
     }
+    if config.protect_git_metadata_enabled() {
+        lines.push(
+            "Git metadata protection: ENABLED (.git/hooks, .git/config, and .gitmodules write-protected)".into(),
+        );
+    }
     lines.extend([
         "Effective policy (every nondefault field):".into(),
         policy
@@ -3617,6 +3631,7 @@ mod tests {
             explicit: true,
             share_host_home: true,
             lockdown: true,
+            protect_git_metadata: true,
             systemd_user: true,
             gpu: true,
             tailscale: true,
