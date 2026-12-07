@@ -119,12 +119,12 @@ turning a checked-in file into trusted host input.
 }
 ```
 
-Host requests may include a port. Approval records that exact port, while the
-current filtered proxy authorizes the named host on any requested TCP port;
-the final access review states that consequence. A `map` value must be an
-absolute path and still passes the normal credential-root and inode-identity
-checks. Environment and secret values are never placed in the manifest or
-saved profile.
+Host requests may include a port. When a port is named, the filtered proxy
+authorizes that host on that TCP port alone; without a port, it authorizes TCP
+ports 443 and 80; the final access review states that scope. A `map` value must
+be an absolute path and still passes the normal credential-root and
+inode-identity checks. Environment and secret values are never placed in the
+manifest or saved profile.
 
 `--request KIND=VALUE` is a repeatable convenience for simple requests. It is
 identified as requester `command-line`; structured requests should use a

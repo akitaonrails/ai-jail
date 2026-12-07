@@ -96,6 +96,72 @@ fn cat_available() -> bool {
 }
 
 #[test]
+fn protect_git_metadata_blocks_hook_config_and_gitmodules_writes_while_allowing_git_object_writes()
+ {
+    require_bwrap!();
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("protect-git-meta-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let home = root.join("home");
+    let xdg = root.join("xdg");
+    let project = root.join("project");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&xdg).unwrap();
+    std::fs::create_dir_all(project.join(".git/hooks")).unwrap();
+    std::fs::create_dir_all(project.join(".git/objects")).unwrap();
+    std::fs::write(
+        project.join(".git/config"),
+        "[core]\n\trepositoryformatversion = 0\n",
+    )
+    .unwrap();
+    std::fs::write(project.join(".gitmodules"), "[submodule \"sub\"]\n")
+        .unwrap();
+
+    let run = |script: &str| {
+        let _lock = SANDBOX_RUN_LOCK.lock().unwrap();
+        Command::new(ai_jail())
+            .args([
+                "--clean",
+                "--no-mise",
+                "--no-toolchains",
+                "--no-agent-state",
+                "--no-network",
+                "--no-save-config",
+                "--no-status-bar",
+                "--exec",
+                "--protect-git-metadata",
+                "/bin/sh",
+                "-c",
+                script,
+            ])
+            .current_dir(&project)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &xdg)
+            .output()
+            .expect("failed to run ai-jail")
+    };
+
+    assert!(
+        !run("echo pwn > .git/hooks/pre-commit").status.success(),
+        "writing .git/hooks/pre-commit must fail under --protect-git-metadata"
+    );
+    assert!(
+        !run("echo pwn >> .git/config").status.success(),
+        "modifying .git/config must fail under --protect-git-metadata"
+    );
+    assert!(
+        !run("echo pwn >> .gitmodules").status.success(),
+        "modifying .gitmodules must fail under --protect-git-metadata"
+    );
+    assert_ok(&run(
+        "echo ok > .git/objects/probe && echo src > tracked.txt && cat .git/config >/dev/null",
+    ));
+    assert!(project.join("tracked.txt").is_file());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn same_path_leaf_overrides_an_alternate_source_ancestor() {
     require_bwrap!();
     if !cat_available() {

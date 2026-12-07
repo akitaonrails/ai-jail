@@ -41,6 +41,10 @@ OPTIONS:
     --private-home / --no-private-home
                                    Disable/enable automatic host home dotdir passthrough
     --lockdown / --no-lockdown     Enable/disable strict read-only lockdown mode
+    --protect-git-metadata / --no-protect-git-metadata
+                                   Deny writes to .git/hooks, .git/config, and .gitmodules
+                                   inside the writable project while keeping commits working
+                                   (default: off)
     --landlock / --no-landlock     Enable/disable Landlock LSM (Linux 5.13+, default: on)
     --seccomp / --no-seccomp       Enable/disable seccomp syscall filter (Linux, default: on)
     --rlimits / --no-rlimits       Enable/disable resource limits (default: on)
@@ -184,9 +188,10 @@ OPTIONS:
     --allow-tcp-port <PORT>        Deprecated and rejected at launch (UDP cannot be
                                    isolated); use --allow-host for filtered egress
                                    instead (still parsed for back-compat)
-    --allow-host <HOST>            Allow CONNECT egress to HOST and its subdomains via the
-                                   built-in filtered proxy (repeatable; implies filtered
-                                   network mode; cannot combine with --network)
+    --allow-host <HOST[:PORT]>     Allow CONNECT egress to HOST and its subdomains via the
+                                   built-in filtered proxy, on ports 443 and 80, or on PORT
+                                   alone when named (github.com:22, [::1]:8443; repeatable;
+                                   implies filtered network mode; cannot combine with --network)
     --prompt-hosts / --no-prompt-hosts
                                    In filtered egress mode, ask through a desktop
                                    notification (notify-send) before refusing a host
@@ -225,6 +230,7 @@ pub struct CliArgs {
     pub deny_path_exceptions: Vec<PathBuf>,
     pub private_home: Option<bool>,
     pub lockdown: Option<bool>,
+    pub protect_git_metadata: Option<bool>,
     pub landlock: Option<bool>,
     pub seccomp: Option<bool>,
     pub rlimits: Option<bool>,
@@ -471,6 +477,9 @@ pub fn parse_from(mut parser: lexopt::Parser) -> Result<CliArgs, String> {
             Long(s @ ("lockdown" | "no-lockdown")) => {
                 args.lockdown = Some(s == "lockdown");
             }
+            Long(s @ ("protect-git-metadata" | "no-protect-git-metadata")) => {
+                args.protect_git_metadata = Some(s == "protect-git-metadata");
+            }
             Long(s @ ("private-home" | "no-private-home")) => {
                 args.private_home = Some(s == "private-home");
             }
@@ -526,6 +535,8 @@ pub fn parse_from(mut parser: lexopt::Parser) -> Result<CliArgs, String> {
                 if host.is_empty() {
                     return Err("--allow-host requires a non-empty host".into());
                 }
+                crate::proxy::split_allow_entry(&host)
+                    .map_err(|e| format!("--allow-host: {e}"))?;
                 args.allow_hosts.push(host.into_owned());
             }
             Long("allow-private-host") => {
@@ -536,6 +547,8 @@ pub fn parse_from(mut parser: lexopt::Parser) -> Result<CliArgs, String> {
                         "--allow-private-host requires a non-empty host".into(),
                     );
                 }
+                crate::proxy::split_allow_entry(&host)
+                    .map_err(|e| format!("--allow-private-host: {e}"))?;
                 args.allow_private_hosts.push(host.into_owned());
             }
             Long("forward-port") => {
@@ -1172,6 +1185,8 @@ const SANDBOX_LONG_FLAGS: &[&str] = &[
     "--no-private-home",
     "--lockdown",
     "--no-lockdown",
+    "--protect-git-metadata",
+    "--no-protect-git-metadata",
     "--no-display",
     "--display",
     "--audio",
@@ -1359,6 +1374,8 @@ const INTERFACE_UNDOCUMENTED_BASELINE: &[&str] = &[
     "--no-private-home",
     "--lockdown",
     "--no-lockdown",
+    "--protect-git-metadata",
+    "--no-protect-git-metadata",
     "--no-display",
     "--display",
     "--audio",
@@ -1588,6 +1605,7 @@ mod tests {
         let toggles = [
             "private-home",
             "lockdown",
+            "protect-git-metadata",
             "display",
             "audio",
             "github",
@@ -1812,6 +1830,16 @@ mod tests {
     fn parse_no_lockdown() {
         let args = parse_test(&["--no-lockdown", "bash"]).unwrap();
         assert_eq!(args.lockdown, Some(false));
+    }
+
+    #[test]
+    fn parse_protect_git_metadata_flag_pair() {
+        let args = parse_test(&["--protect-git-metadata", "bash"]).unwrap();
+        assert_eq!(args.protect_git_metadata, Some(true));
+        let args = parse_test(&["--no-protect-git-metadata", "bash"]).unwrap();
+        assert_eq!(args.protect_git_metadata, Some(false));
+        let err = parse_test(&["bash", "--protect-git-metadata"]).unwrap_err();
+        assert!(err.contains("--protect-git-metadata"), "{err}");
     }
 
     #[test]
@@ -3698,10 +3726,10 @@ mod interface_profile_tests {
     --gpu --no-docker --docker --tailscale --no-tailscale --landlock
     --no-landlock --seccomp --no-seccomp --rlimits --no-rlimits --ssh
     --no-ssh --pictures --no-pictures --clean
-    --rw-map --ro-map --overlay-map --map --mask --deny-path
+    --rw-map --overlay-map --map --mask --deny-path
     --mask-except --deny-path-except --hide-dotdir --allow-tcp-port
     --allow-private-host --systemd-user --no-systemd-user
-    --worktree --no-worktree --browser --no-browser --claude-dir --x11
+    --no-worktree --browser --no-browser --claude-dir --x11
     --no-x11 --host-shm --no-host-shm --terminal-passthrough
     --no-terminal-passthrough --agent-state --no-agent-state
     --publish-port --inherit-env --no-inherit-env --update-check

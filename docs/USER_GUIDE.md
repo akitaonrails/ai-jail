@@ -474,6 +474,42 @@ changing configuration. Automation should pass every intended grant and
 restriction explicitly on each launch. Pending required wrapper requests fail
 with their distinct noninteractive exit code instead of becoming authority.
 
+## Running inside another macOS sandbox
+
+Seatbelt cannot be nested. If ai-jail starts inside a process that is already
+sandboxed (another ai-jail, or an agent's own sandbox), it exits with code 5
+(`backend_unavailable`) and "already running inside a macOS sandbox" instead of
+letting `sandbox-exec` fail with `sandbox_apply: Operation not permitted`. Run
+ai-jail from an unsandboxed shell, or disable the outer sandbox. `--dry-run`
+only warns and still prints the profile. Linux is unaffected.
+
+## Starting directory
+
+Start ai-jail from a project directory. Launching from `/`, `$HOME` (or an
+ancestor of `$HOME`), or a system root such as `/proc`, `/dev`, `/tmp`, `/run`,
+`/sys`, `/etc`, `/usr`, or `/var` is refused so the recursive project mount
+cannot shadow the sandbox's isolated pseudo-filesystems, private `/tmp`, or
+home-directory protections. Subdirectories inside `$HOME` or `/tmp` (for example
+`~/Projects/app` or `/tmp/scratch-repo`) work normally.
+
+## Protecting Git hooks and config
+
+By default the writable project directory includes `.git/`, so an agent could
+edit `.git/hooks/`, `.git/config`, or `.gitmodules`. Enable `Protect .git hooks
+& config` in **Additional capabilities**, pass `--protect-git-metadata`, or set
+`protect_git_metadata = true` in `~/.config/ai-jail/config.toml` (or in project
+constraints) to deny writes to `.git/hooks`, `.git/config`, `config.worktree`,
+and `.gitmodules` (plus linked-worktree metadata under `--worktree`) while
+keeping `.git/objects`, `.git/refs`, `HEAD`, and `index` writable for normal
+commits. Pass `--no-protect-git-metadata` on the CLI (or
+`protect_git_metadata = false` in trusted config) to turn it off for a trusted
+maintenance session; untrusted project policy can enable the restriction, never
+disable a global `protect_git_metadata = true`. On macOS, Seatbelt regex rules
+also cover absent paths and close the `.git` rename bypass; on Linux, read-only
+bind mounts stop in-place edits and file replacement, though a process with
+project-root write access can still rename `.git` and create a new one (use
+`--ro-map .git` or `--lockdown` when untrusted code must not touch `.git` at all).
+
 ## Linked worktrees
 
 By default the saved policy is keyed by the canonical path of the directory

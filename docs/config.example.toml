@@ -70,6 +70,7 @@
 
 # Isolation, terminal and diagnostics
 # lockdown = false
+# protect_git_metadata = false
 # no_landlock = false
 # no_seccomp = false
 # no_rlimits = false

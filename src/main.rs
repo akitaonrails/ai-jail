@@ -323,6 +323,8 @@ fn validate_network_flags(config: &config::Config) -> Result<(), String> {
     if !config.allow_tcp_ports().is_empty() {
         return Err("--allow-tcp-port is disabled (UDP cannot be isolated); use --allow-host for filtered egress instead".into());
     }
+    proxy::validate_allowlist(config.allow_hosts())?;
+    proxy::validate_allowlist(config.allow_private_hosts())?;
     if config.network_enabled() && config.has_filtered_hosts() {
         return Err("--network and --allow-host/--allow-private-host are mutually exclusive: filtered egress and unrestricted network cannot be combined".into());
     }
@@ -2100,6 +2102,7 @@ fn run(
     let config = launch_runner.config();
     // Check sandbox tool is available
     sandbox::check()?;
+    sandbox::check_not_nested(cli.dry_run)?;
 
     // Platform-specific info messages (e.g. no-op flags on macOS)
     sandbox::platform_notes(config);
@@ -2165,6 +2168,7 @@ fn run(
     {
         let mut allowlist = config.allow_hosts().to_vec();
         allowlist.extend(config.allow_private_hosts().iter().cloned());
+        proxy::validate_allowlist(&allowlist)?;
         let mut proxy_config = proxy::ProxyConfig::new(allowlist);
         proxy_config.allow_private_hosts =
             config.allow_private_hosts().to_vec();
@@ -2175,6 +2179,7 @@ fn run(
         // (`cargo build --release`, `cargo install`) has neither the env-var
         // read nor the string, so they cannot be reached at runtime.
         proxy_config.danger_allow_private = test_allow_private();
+        proxy_config.danger_any_port = test_allow_private();
         proxy_config.danger_extra_roots = test_extra_roots();
         // The audit handle is supervisor-side; the sandbox never sees
         // the file it appends to.
@@ -2201,6 +2206,7 @@ fn run(
     {
         let mut allowlist = config.allow_hosts().to_vec();
         allowlist.extend(config.allow_private_hosts().iter().cloned());
+        proxy::validate_allowlist(&allowlist)?;
         let mut proxy_config = proxy::ProxyConfig::new(allowlist);
         proxy_config.allow_private_hosts =
             config.allow_private_hosts().to_vec();
@@ -2745,6 +2751,7 @@ fn error_exit_code(message: &str) -> i32 {
         || message.contains("Failed to execute bwrap")
         || message.contains("bwrap found at")
         || message.contains("sandbox-exec not found")
+        || message.contains("already running inside a macOS sandbox")
     {
         integration::EXIT_BACKEND_UNAVAILABLE
     } else {
@@ -3951,6 +3958,13 @@ mod tests {
                 "AJ-ENV-002 approved environment variable is missing"
             ),
             crate::integration::EXIT_BLOCKED
+        );
+        assert_eq!(
+            error_exit_code(
+                "ai-jail is already running inside a macOS sandbox \
+                 (Seatbelt cannot be nested)."
+            ),
+            crate::integration::EXIT_BACKEND_UNAVAILABLE
         );
         assert_eq!(error_exit_code("ordinary configuration error"), 1);
     }

@@ -234,6 +234,7 @@ struct MountSet {
     /// shadowing rule as `extra_inside` (#83). Without this, writes
     /// bypassed the copy-on-write layer and landed in the real files.
     overlay_inside: Vec<Mount>,
+    git_metadata_protect: Vec<Mount>,
     mask: Vec<Mount>,
     deny: Vec<Mount>,
     /// tmpfs that hides the on-host overlay upper/work storage from
@@ -261,7 +262,7 @@ impl MountSet {
             .chain(self.extra.iter())
             .chain(self.extra_inside.iter())
     }
-    fn ordered_mounts(&self) -> [&[Mount]; 29] {
+    fn ordered_mounts(&self) -> [&[Mount]; 30] {
         [
             &self.base,
             &self.sys_masks,
@@ -289,6 +290,7 @@ impl MountSet {
             &self.devin_state_inside,
             &self.extra_inside,
             &self.overlay_inside,
+            &self.git_metadata_protect,
             &self.mask,
             &self.deny,
             &self.overlay_hide,
@@ -2216,6 +2218,10 @@ fn discover_mounts_full(
     verbose: bool,
     legacy_mask_mountable: bool,
 ) -> Result<MountSet, String> {
+    #[cfg(not(test))]
+    crate::config_store::validate_project_dir(
+        &super::canonicalize_existing_prefix(project_dir),
+    )?;
     let lockdown = config.lockdown_enabled();
     let browser_profile = config.browser_profile();
     let browser_mode = browser_profile.is_some();
@@ -2439,6 +2445,15 @@ fn discover_mounts_full(
         devin_state_inside,
         extra_inside,
         overlay_inside,
+        git_metadata_protect: discover_git_metadata_mounts(
+            config,
+            project_dir,
+            sources.empty_path,
+            sources.create_dirs,
+            lockdown,
+            browser_mode,
+            verbose,
+        ),
         mask: mask_mounts,
         deny: deny_mounts,
         overlay_hide: overlay_hide_v,
@@ -2565,6 +2580,199 @@ fn discover_deny_mounts(
         deny_dir_path,
         verbose,
     )
+}
+
+/// Opt-in write protection (`--protect-git-metadata`) for `.git/hooks`,
+/// `.git/config`, `config.worktree`, and `.gitmodules` inside the writable
+/// project (plus linked worktree metadata directories when `--worktree` is
+/// active). Applied after the project and worktree binds so the read-only
+/// submounts win, and before `--mask` / `--deny-path` so confidentiality
+/// overrides still take precedence.
+fn discover_git_metadata_mounts(
+    config: &Config,
+    project_dir: &Path,
+    empty_path: &Path,
+    create_dirs: bool,
+    lockdown: bool,
+    browser_mode: bool,
+    verbose: bool,
+) -> Vec<Mount> {
+    if lockdown || browser_mode || !config.protect_git_metadata_enabled() {
+        return Vec::new();
+    }
+    let mut mounts = Vec::new();
+    protect_git_dir_mounts(
+        &project_dir.join(".git"),
+        empty_path,
+        create_dirs,
+        verbose,
+        &mut mounts,
+    );
+    let gitmodules = project_dir.join(".gitmodules");
+    if let Ok(meta) = std::fs::symlink_metadata(&gitmodules) {
+        if verbose {
+            output::verbose(&format!(
+                "Protect git metadata: {} (ro)",
+                gitmodules.display()
+            ));
+        }
+        if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+            mounts.push(Mount::RoBind {
+                src: gitmodules.clone(),
+                dest: gitmodules,
+            });
+        } else if meta.file_type().is_file() && !meta.file_type().is_symlink() {
+            mounts.push(Mount::FileRoBind {
+                src: gitmodules.clone(),
+                dest: gitmodules,
+            });
+        } else {
+            mounts.push(Mount::FileRoBind {
+                src: empty_path.to_path_buf(),
+                dest: gitmodules,
+            });
+        }
+    }
+    if let Some(worktree) =
+        super::discover_git_worktree_paths(config, project_dir, false)
+    {
+        for dir in worktree.unique_paths() {
+            protect_git_dir_mounts(
+                &dir,
+                empty_path,
+                create_dirs,
+                verbose,
+                &mut mounts,
+            );
+        }
+    }
+    mounts
+}
+
+fn protect_git_dir_mounts(
+    git_dir: &Path,
+    empty_path: &Path,
+    create_dirs: bool,
+    verbose: bool,
+    mounts: &mut Vec<Mount>,
+) {
+    let Ok(git_meta) = std::fs::symlink_metadata(git_dir) else {
+        return;
+    };
+    if !git_meta.file_type().is_dir() || git_meta.file_type().is_symlink() {
+        return;
+    }
+
+    let hooks = git_dir.join("hooks");
+    match std::fs::symlink_metadata(&hooks) {
+        Ok(meta)
+            if meta.file_type().is_dir() && !meta.file_type().is_symlink() =>
+        {
+            if verbose {
+                output::verbose(&format!(
+                    "Protect git metadata: {} (ro dir)",
+                    hooks.display()
+                ));
+            }
+            mounts.push(Mount::RoBind {
+                src: hooks.clone(),
+                dest: hooks,
+            });
+        }
+        Ok(_) => {
+            mounts.push(Mount::FileRoBind {
+                src: empty_path.to_path_buf(),
+                dest: hooks,
+            });
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let ready = if create_dirs {
+                let _ = std::fs::create_dir(&hooks);
+                std::fs::symlink_metadata(&hooks).is_ok_and(|m| {
+                    m.file_type().is_dir() && !m.file_type().is_symlink()
+                })
+            } else {
+                true
+            };
+            if ready {
+                mounts.push(Mount::RoBind {
+                    src: hooks.clone(),
+                    dest: hooks,
+                });
+            }
+        }
+        Err(_) => {}
+    }
+
+    let cfg = git_dir.join("config");
+    match std::fs::symlink_metadata(&cfg) {
+        Ok(meta)
+            if meta.file_type().is_file() && !meta.file_type().is_symlink() =>
+        {
+            if verbose {
+                output::verbose(&format!(
+                    "Protect git metadata: {} (ro file)",
+                    cfg.display()
+                ));
+            }
+            mounts.push(Mount::FileRoBind {
+                src: cfg.clone(),
+                dest: cfg,
+            });
+        }
+        Ok(meta)
+            if meta.file_type().is_dir() && !meta.file_type().is_symlink() =>
+        {
+            mounts.push(Mount::RoBind {
+                src: cfg.clone(),
+                dest: cfg,
+            });
+        }
+        Ok(_) => {
+            mounts.push(Mount::FileRoBind {
+                src: empty_path.to_path_buf(),
+                dest: cfg,
+            });
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let ready = if create_dirs {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&cfg)
+                    .is_ok()
+            } else {
+                true
+            };
+            if ready {
+                mounts.push(Mount::FileRoBind {
+                    src: empty_path.to_path_buf(),
+                    dest: cfg,
+                });
+            }
+        }
+        Err(_) => {}
+    }
+
+    let worktree_cfg = git_dir.join("config.worktree");
+    if let Ok(meta) = std::fs::symlink_metadata(&worktree_cfg) {
+        if meta.file_type().is_file() && !meta.file_type().is_symlink() {
+            mounts.push(Mount::FileRoBind {
+                src: worktree_cfg.clone(),
+                dest: worktree_cfg,
+            });
+        } else if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+            mounts.push(Mount::RoBind {
+                src: worktree_cfg.clone(),
+                dest: worktree_cfg,
+            });
+        } else {
+            mounts.push(Mount::FileRoBind {
+                src: empty_path.to_path_buf(),
+                dest: worktree_cfg,
+            });
+        }
+    }
 }
 
 fn discover_pictures_mount(
@@ -6166,6 +6374,143 @@ mod tests {
         )));
 
         let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn no_private_home_with_docker_config_does_not_mount_whole_docker_dir() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let home = std::env::temp_dir().join(format!(
+            "ai-jail-bwrap-docker-config-home-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        let docker_dir = home.join(".docker");
+        std::fs::create_dir_all(&docker_dir).unwrap();
+        std::fs::write(docker_dir.join("config.json"), "{}\n").unwrap();
+        std::fs::write(docker_dir.join("key.pem"), "secret\n").unwrap();
+
+        let _home = EnvVarGuard::set("HOME", &home);
+        let config = Config {
+            private_home: Some(false),
+            docker_config: Some(true),
+            ..Config::default()
+        };
+        let exempt = super::super::dotdir_exemptions(&config);
+        let mounts =
+            discover_home_dotfiles_full(&config, false, &exempt, false, false);
+
+        assert!(
+            !mounts.iter().any(|m| m.dest() == docker_dir),
+            "--no-private-home --docker-config must not bind the whole \
+             ~/.docker directory: {mounts:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn protect_git_metadata_mounts_hooks_config_and_gitmodules_read_only_after_project()
+     {
+        let root = std::env::temp_dir()
+            .join(format!("ai-jail-bwrap-protect-git-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let project = root.join("project");
+        std::fs::create_dir_all(project.join(".git/hooks")).unwrap();
+        std::fs::write(project.join(".git/config"), "[core]\n").unwrap();
+        std::fs::write(project.join(".gitmodules"), "[submodule \"x\"]\n")
+            .unwrap();
+        let empty = root.join("empty");
+        std::fs::write(&empty, "").unwrap();
+
+        let off = discover_git_metadata_mounts(
+            &Config::default(),
+            &project,
+            &empty,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert!(off.is_empty());
+
+        let enabled = Config {
+            protect_git_metadata: Some(true),
+            ..Config::default()
+        };
+        let mounts = discover_git_metadata_mounts(
+            &enabled, &project, &empty, false, false, false, false,
+        );
+        assert!(mounts.iter().any(|m| matches!(
+            m,
+            Mount::RoBind { dest, .. } if dest == &project.join(".git/hooks")
+        )));
+        assert!(mounts.iter().any(|m| matches!(
+            m,
+            Mount::FileRoBind { src, dest }
+                if src == &project.join(".git/config")
+                    && dest == &project.join(".git/config")
+        )));
+        assert!(mounts.iter().any(|m| matches!(
+            m,
+            Mount::FileRoBind { src, dest }
+                if src == &project.join(".gitmodules")
+                    && dest == &project.join(".gitmodules")
+        )));
+
+        // Ordering check in MountSet: git_metadata_protect follows project and
+        // precedes mask/deny.
+        let set = MountSet {
+            project: project_mount(&project, false),
+            git_metadata_protect: mounts,
+            mask: vec![Mount::FileRoBind {
+                src: empty.clone(),
+                dest: project.join(".git/config"),
+            }],
+            ..MountSet::default()
+        };
+        let args = set.all_mount_args();
+        let bind_project_pos = args
+            .windows(3)
+            .position(|w| {
+                w[0] == "--bind" && w[2] == project.display().to_string()
+            })
+            .expect("project bind");
+        let ro_hooks_pos = args
+            .windows(3)
+            .position(|w| {
+                w[0] == "--ro-bind"
+                    && w[2] == project.join(".git/hooks").display().to_string()
+            })
+            .expect("ro hooks bind");
+        let mask_config_pos = args
+            .windows(3)
+            .rposition(|w| {
+                w[0] == "--ro-bind"
+                    && w[1] == empty.display().to_string()
+                    && w[2] == project.join(".git/config").display().to_string()
+            })
+            .expect("mask config bind");
+        assert!(ro_hooks_pos > bind_project_pos);
+        assert!(mask_config_pos > ro_hooks_pos);
+
+        // Absent .gitmodules must not be created on disk when create_dirs=true.
+        let bare_project = root.join("bare-project");
+        std::fs::create_dir_all(bare_project.join(".git")).unwrap();
+        let created = discover_git_metadata_mounts(
+            &enabled,
+            &bare_project,
+            &empty,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert!(!bare_project.join(".gitmodules").exists());
+        assert!(bare_project.join(".git/hooks").is_dir());
+        assert!(bare_project.join(".git/config").is_file());
+        assert_eq!(created.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Index of the first exact `[flag, src, dest]` triple in the args.

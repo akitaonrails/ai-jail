@@ -336,6 +336,12 @@ pub struct Config {
     pub private_home: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lockdown: Option<bool>,
+    /// Opt-in write protection for `.git/hooks`, `.git/config`, and
+    /// `.gitmodules` inside the writable project (issue #269). Monotonic
+    /// restriction: untrusted repository policy may enable it (`true`), never
+    /// disable a baseline `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protect_git_metadata: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_landlock: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -952,6 +958,9 @@ impl Config {
     }
     pub fn lockdown_enabled(&self) -> bool {
         self.lockdown == Some(true)
+    }
+    pub fn protect_git_metadata_enabled(&self) -> bool {
+        self.protect_git_metadata == Some(true)
     }
     pub fn save_config_enabled(&self) -> bool {
         self.no_save_config != Some(true)
@@ -1969,6 +1978,7 @@ const LOCKDOWN_DROPS: &[&str] = &[
     "no_toolchains",
     "agent_state",
     "allow_loopback_connect",
+    "protect_git_metadata",
 ];
 #[cfg(not(target_os = "linux"))]
 const LOCKDOWN_DROPS: &[&str] = &[
@@ -1995,6 +2005,7 @@ const LOCKDOWN_DROPS: &[&str] = &[
     "no_toolchains",
     "agent_state",
     "allow_loopback_connect",
+    "protect_git_metadata",
 ];
 
 /// The `granted="…"` payload: values joined by `,`, with `\\`, `"` and
@@ -2299,6 +2310,7 @@ fn merge_trusted(global: Config, local: Config) -> Config {
     take!(browser_profile);
     take!(private_home);
     take!(lockdown);
+    take!(protect_git_metadata);
     take!(no_landlock);
     take!(no_seccomp);
     take!(no_rlimits);
@@ -2785,6 +2797,8 @@ pub(crate) fn merge_layer_report(
     monotonic!(private_home, |config: &Config| !config
         .private_home_enabled());
     monotonic!(lockdown, |config: &Config| !config.lockdown_enabled());
+    monotonic!(protect_git_metadata, |config: &Config| !config
+        .protect_git_metadata_enabled());
     monotonic!(no_landlock, |config: &Config| !config.landlock_enabled());
     monotonic!(no_seccomp, |config: &Config| !config.seccomp_enabled());
     monotonic!(no_rlimits, |config: &Config| !config.rlimits_enabled());
@@ -3566,6 +3580,7 @@ pub fn merge(cli: &CliArgs, existing: Config) -> Config {
     direct!(private_home);
     invert!(worktree, no_worktree);
     direct!(lockdown);
+    direct!(protect_git_metadata);
     direct!(systemd_user);
     invert!(landlock, no_landlock);
     invert!(seccomp, no_seccomp);
@@ -3793,6 +3808,10 @@ pub fn display_status(config: &Config, stored_path: Option<&Path>) {
     print_auto_tristate("  Rlimits", config.no_rlimits);
     print_shared_or_hidden("  systemd --user", config.systemd_user);
     print_auto_tristate("  Lockdown", config.lockdown.map(|v| !v));
+    print_opt_in_enabled(
+        "  Protect .git metadata",
+        config.protect_git_metadata,
+    );
     print_allow_tcp_ports(&config.allow_tcp_ports, config.lockdown_enabled());
     print_default_on_tristate("  Status bar", config.no_status_bar);
     if config.status_bar_enabled() {
@@ -5888,6 +5907,7 @@ no_gpu = true
             browser_profile: Some("soft".into()),
             private_home: Some(true),
             lockdown: Some(true),
+            protect_git_metadata: Some(true),
             no_landlock: Some(false),
             no_status_bar: None,
             status_bar_style: None,
@@ -5947,6 +5967,10 @@ no_gpu = true
         assert_eq!(deserialized.browser_profile, config.browser_profile);
         assert_eq!(deserialized.private_home, config.private_home);
         assert_eq!(deserialized.lockdown, config.lockdown);
+        assert_eq!(
+            deserialized.protect_git_metadata,
+            config.protect_git_metadata
+        );
         assert_eq!(deserialized.no_landlock, config.no_landlock);
         assert_eq!(deserialized.resize_redraw_key, config.resize_redraw_key);
         assert_eq!(deserialized.no_seccomp, config.no_seccomp);
@@ -7618,6 +7642,51 @@ publish_ports = [4096]
         assert_eq!(
             merge(&cli, trusted).forward_ports,
             vec![5173, 8080, 49374, 64342]
+        );
+    }
+
+    #[test]
+    fn regression_v3_7_1_config_without_protect_git_metadata() {
+        let toml = r#"
+command = ["claude"]
+private_home = true
+lockdown = false
+"#;
+        let cfg = parse_toml(toml).unwrap();
+        assert_eq!(cfg.protect_git_metadata, None);
+        assert!(!cfg.protect_git_metadata_enabled());
+    }
+
+    #[test]
+    fn protect_git_metadata_is_monotonic_restriction() {
+        let (tightened, warnings) = merge_with_global_report(
+            Config::default(),
+            Config {
+                protect_git_metadata: Some(true),
+                ..Config::default()
+            },
+            Path::new("/project"),
+        );
+        assert!(tightened.protect_git_metadata_enabled());
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        let (kept, warnings) = merge_with_global_report(
+            Config {
+                protect_git_metadata: Some(true),
+                ..Config::default()
+            },
+            Config {
+                protect_git_metadata: Some(false),
+                ..Config::default()
+            },
+            Path::new("/project"),
+        );
+        assert!(kept.protect_git_metadata_enabled());
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.text.contains("protect_git_metadata")),
+            "{warnings:?}"
         );
     }
 
@@ -9313,6 +9382,7 @@ hide_dotdirs = [".my_secrets"]
             browser_profile: Some("hard".into()),
             private_home: Some(true),
             lockdown: Some(false),
+            protect_git_metadata: None,
             no_landlock: None,
             no_status_bar: None,
             status_bar_style: None,

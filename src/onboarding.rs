@@ -55,6 +55,7 @@ pub(crate) struct AdditionalSelection {
     pub explicit: bool,
     pub share_host_home: bool,
     pub lockdown: bool,
+    pub protect_git_metadata: bool,
     pub systemd_user: bool,
     pub gpu: bool,
     pub tailscale: bool,
@@ -85,6 +86,7 @@ impl AdditionalSelection {
     pub(crate) fn any_enabled(&self) -> bool {
         self.share_host_home
             || self.lockdown
+            || self.protect_git_metadata
             || self.systemd_user
             || self.gpu
             || self.tailscale
@@ -116,6 +118,7 @@ impl AdditionalSelection {
             explicit: true,
             share_host_home: !config.private_home_enabled(),
             lockdown: config.lockdown_enabled(),
+            protect_git_metadata: config.protect_git_metadata_enabled(),
             systemd_user: config.systemd_user_enabled(),
             gpu: config.gpu_enabled(),
             tailscale: config.tailscale_enabled(),
@@ -149,6 +152,11 @@ impl AdditionalSelection {
             // rather than disappear as an unset field.
             config.private_home = Some(!self.share_host_home);
             config.lockdown = Some(self.lockdown);
+            // Only assert `true` from project grants so an unchosen restriction
+            // row in onboarding does not silently disable a global
+            // `protect_git_metadata = true` policy.
+            config.protect_git_metadata =
+                self.protect_git_metadata.then_some(true);
             config.systemd_user = Some(self.systemd_user);
             config.no_gpu = Some(!self.gpu);
             config.tailscale = Some(self.tailscale);
@@ -179,6 +187,7 @@ impl AdditionalSelection {
         // overriding unrelated restrictive global policy.
         config.private_home = self.share_host_home.then_some(false);
         config.lockdown = self.lockdown.then_some(true);
+        config.protect_git_metadata = self.protect_git_metadata.then_some(true);
         config.systemd_user = self.systemd_user.then_some(true);
         config.no_gpu = self.gpu.then_some(false);
         config.tailscale = self.tailscale.then_some(true);
@@ -263,6 +272,8 @@ pub(crate) struct Selection {
     pub requested_hosts: Vec<String>,
     pub requested_private_hosts: Vec<String>,
     pub requested_secrets: std::collections::BTreeMap<String, String>,
+    pub forward_ports: Vec<u16>,
+    pub publish_ports: Vec<u16>,
     pub restricted_ssh: Option<crate::ssh_restricted::Policy>,
     pub additional: AdditionalSelection,
 }
@@ -293,6 +304,8 @@ impl Selection {
             requested_hosts: Vec::new(),
             requested_private_hosts: Vec::new(),
             requested_secrets: std::collections::BTreeMap::new(),
+            forward_ports: config.forward_ports.clone(),
+            publish_ports: config.publish_ports.clone(),
             restricted_ssh: None,
             additional: AdditionalSelection::from_config(config),
         }
@@ -327,6 +340,8 @@ impl Selection {
                 .collect(),
             requested_private_hosts: config.allow_private_hosts.clone(),
             requested_secrets: config.secret_hosts.clone(),
+            forward_ports: config.forward_ports.clone(),
+            publish_ports: config.publish_ports.clone(),
             restricted_ssh: restricted_ssh.cloned(),
             additional: AdditionalSelection::from_config(config),
         }
@@ -364,10 +379,79 @@ impl Selection {
             allow_hosts,
             allow_private_hosts: self.requested_private_hosts.clone(),
             secret_hosts: self.requested_secrets.clone(),
+            forward_ports: self.forward_ports.clone(),
+            publish_ports: self.publish_ports.clone(),
             ..Config::default()
         };
         self.additional.apply_to(&mut grants);
         grants
+    }
+
+    pub(crate) fn project_network_conflicts(&self) -> Vec<String> {
+        let mut items = Vec::new();
+        if !self.requested_hosts.is_empty() {
+            items.push(format!(
+                "allow_hosts ({})",
+                self.requested_hosts
+                    .iter()
+                    .map(|h| escape_control_bytes(h))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if !self.requested_private_hosts.is_empty() {
+            items.push(format!(
+                "allow_private_hosts ({})",
+                self.requested_private_hosts
+                    .iter()
+                    .map(|h| escape_control_bytes(h))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if !self.forward_ports.is_empty() {
+            items.push(format!(
+                "forward_ports ({})",
+                self.forward_ports
+                    .iter()
+                    .map(u16::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if !self.publish_ports.is_empty() {
+            items.push(format!(
+                "publish_ports ({})",
+                self.publish_ports
+                    .iter()
+                    .map(u16::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        items
+    }
+
+    pub(crate) fn clear_project_network_conflicts(&mut self) {
+        self.requested_hosts.clear();
+        self.requested_private_hosts.clear();
+        self.forward_ports.clear();
+        self.publish_ports.clear();
+    }
+
+    pub(crate) fn retained_proxy_conflicts(&self) -> Vec<String> {
+        if self.requested_secrets.is_empty() {
+            return Vec::new();
+        }
+        let keys = self
+            .requested_secrets
+            .keys()
+            .map(|k| escape_control_bytes(k))
+            .collect::<Vec<_>>()
+            .join(", ");
+        vec![format!(
+            "project saved secret_hosts ({keys}) require filtered egress"
+        )]
     }
 
     fn profile(&self, harness: &str) -> ProposedProfile {
@@ -568,7 +652,7 @@ fn api_grant(harness: &str, hosts: &[&str], saved: Option<bool>) -> GrantSpec {
     let host_list = hosts.join(", ");
     GrantSpec {
         resource: format!("TCP connections to {host_list} and their subdomains"),
-        access: "Connect to any requested TCP port through the filtered proxy".into(),
+        access: "Connect on TCP ports 443 and 80 through the filtered proxy".into(),
         process: process_label(harness),
         duration: duration(saved),
         scope: "Public addresses for this hostname; private and loopback addresses stay blocked".into(),
@@ -805,7 +889,7 @@ fn dependency_grant(harness: &str, saved: Option<bool>) -> GrantSpec {
             "Jail-owned dependency caches and filtered connections to {}",
             crate::sandbox::TOOLCHAIN_REGISTRY_HOSTS.join(", ")
         ),
-        access: "Read toolchain binaries, write isolated caches, and connect to the named hosts".into(),
+        access: "Read toolchain binaries, write isolated caches, and connect to the named hosts on TCP ports 443 and 80".into(),
         process: process_label(harness),
         duration: format!("{}; jail-owned caches persist across runs", duration(saved)),
         scope: "Jail-owned caches and the listed public hostnames plus their subdomains".into(),
@@ -1157,6 +1241,7 @@ pub(crate) fn run(
             recommended_baseline: use_recommended_defaults,
             profile_path: &effective.store.project,
             policy_root,
+            external_network_conflicts: external_network_conflicts(&effective),
         },
         |current, approved| {
             prepare_profile(
@@ -1164,6 +1249,121 @@ pub(crate) fn run(
             )
         },
     )
+}
+
+pub(crate) fn external_network_conflicts(
+    effective: &EffectiveContext<'_>,
+) -> Vec<String> {
+    let mut conflicts = Vec::new();
+    let global_label = match effective.cli.profile.as_deref() {
+        Some(name) => {
+            format!("global/profile '{}'", escape_control_bytes(name))
+        }
+        None => "global config".to_string(),
+    };
+    let push_hosts =
+        |out: &mut Vec<String>, src: &str, key: &str, v: &[String]| {
+            if !v.is_empty() {
+                let list = v
+                    .iter()
+                    .map(|h| escape_control_bytes(h))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                out.push(format!("{src}: {key} ({list})"));
+            }
+        };
+    let push_ports =
+        |out: &mut Vec<String>, src: &str, key: &str, v: &[u16]| {
+            if !v.is_empty() {
+                let list =
+                    v.iter().map(u16::to_string).collect::<Vec<_>>().join(", ");
+                out.push(format!("{src}: {key} ({list})"));
+            }
+        };
+
+    push_hosts(
+        &mut conflicts,
+        &global_label,
+        "allow_hosts",
+        &effective.global.allow_hosts,
+    );
+    push_hosts(
+        &mut conflicts,
+        &global_label,
+        "allow_private_hosts",
+        &effective.global.allow_private_hosts,
+    );
+    push_ports(
+        &mut conflicts,
+        &global_label,
+        "forward_ports",
+        &effective.global.forward_ports,
+    );
+    push_ports(
+        &mut conflicts,
+        &global_label,
+        "publish_ports",
+        &effective.global.publish_ports,
+    );
+    if !effective.global.secret_hosts.is_empty() {
+        let keys = effective
+            .global
+            .secret_hosts
+            .keys()
+            .map(|k| escape_control_bytes(k))
+            .collect::<Vec<_>>()
+            .join(", ");
+        conflicts.push(format!("{global_label}: secret_hosts ({keys})"));
+    }
+
+    push_hosts(
+        &mut conflicts,
+        "CLI",
+        "--allow-host",
+        &effective.cli.allow_hosts,
+    );
+    push_hosts(
+        &mut conflicts,
+        "CLI",
+        "--allow-private-host",
+        &effective.cli.allow_private_hosts,
+    );
+    push_ports(
+        &mut conflicts,
+        "CLI",
+        "--forward-port",
+        &effective.cli.forward_ports,
+    );
+    push_ports(
+        &mut conflicts,
+        "CLI",
+        "--publish-port",
+        &effective.cli.publish_ports,
+    );
+    if !effective.cli.secrets.is_empty() {
+        let keys = effective
+            .cli
+            .secrets
+            .iter()
+            .map(|(k, _)| escape_control_bytes(k))
+            .collect::<Vec<_>>()
+            .join(", ");
+        conflicts.push(format!("CLI: --secret ({keys})"));
+    }
+    if effective.cli.egress_log.is_some() {
+        conflicts.push("CLI: --egress-log (requires filtered egress)".into());
+    }
+    if effective.cli.network == Some(false) {
+        conflicts.push("CLI: --no-network".into());
+    }
+
+    if effective.constraints.network == Some(false) {
+        conflicts.push("project constraints: network = false".into());
+    }
+    if effective.constraints.lockdown == Some(true) {
+        conflicts.push("project constraints: lockdown = true".into());
+    }
+    conflicts
 }
 
 fn review_wrapper_requests(
@@ -1259,17 +1459,30 @@ impl PreparedWrapperRequest {
     }
 }
 
+pub(crate) fn wrapper_host_entry(
+    request: &crate::integration::RequestApproval,
+) -> String {
+    match request.port {
+        Some(port) if request.value.parse::<std::net::Ipv6Addr>().is_ok() => {
+            format!("[{}]:{port}", request.value)
+        }
+        Some(port) => format!("{}:{port}", request.value),
+        None => request.value.clone(),
+    }
+}
+
 pub(crate) fn revoke_wrapper_request(
     selection: &mut Selection,
     request: &crate::integration::RequestApproval,
 ) {
+    let host_entry = wrapper_host_entry(request);
     match request.kind.as_str() {
         "host" => selection
             .requested_hosts
-            .retain(|value| value != &request.value),
+            .retain(|value| value != &host_entry && value != &request.value),
         "private_host" => selection
             .requested_private_hosts
-            .retain(|value| value != &request.value),
+            .retain(|value| value != &host_entry && value != &request.value),
         "env" => remove_env_name(selection, &request.value),
         "secret" => {
             remove_env_name(selection, &request.value);
@@ -1335,16 +1548,15 @@ pub(crate) fn prepare_wrapper_request(
     match request.kind.as_str() {
         "host" | "private_host" => {
             let private = request.kind == "private_host";
+            let entry = wrapper_host_entry(request);
             let port_note = request.port.map_or_else(
-                || "any requested TCP port".to_string(),
-                |port| format!(
-                    "any requested TCP port; the wrapper requested port {port}, but the saved host grant is not port-limited"
-                ),
+                || "TCP ports 443 and 80".to_string(),
+                |port| format!("TCP port {port} only"),
             );
             Ok(direct(GrantSpec {
                 resource: format!(
                     "TCP connections to {}",
-                    escape_control_bytes(&request.value)
+                    escape_control_bytes(&entry)
                 ),
                 access: if private {
                     "Connect through the filtered proxy, including private address ranges"
@@ -1418,10 +1630,14 @@ pub(crate) fn apply_wrapper_request(
     }
     let request = prepared.approval();
     match request.kind.as_str() {
-        "host" => push_unique(&mut selection.requested_hosts, &request.value),
-        "private_host" => {
-            push_unique(&mut selection.requested_private_hosts, &request.value)
-        }
+        "host" => push_unique(
+            &mut selection.requested_hosts,
+            &wrapper_host_entry(request),
+        ),
+        "private_host" => push_unique(
+            &mut selection.requested_private_hosts,
+            &wrapper_host_entry(request),
+        ),
         "env" => apply_env_name(selection, request.value.clone()),
         "secret" => {
             apply_env_name(selection, request.value.clone());
@@ -2536,6 +2752,11 @@ pub(crate) fn render_effective_access_with_profile(
             escape_control_bytes(name)
         ));
     }
+    if config.protect_git_metadata_enabled() {
+        lines.push(
+            "Git metadata protection: ENABLED (.git/hooks, .git/config, and .gitmodules write-protected)".into(),
+        );
+    }
     lines.extend([
         "Effective policy (every nondefault field):".into(),
         policy
@@ -3410,6 +3631,7 @@ mod tests {
             explicit: true,
             share_host_home: true,
             lockdown: true,
+            protect_git_metadata: true,
             systemd_user: true,
             gpu: true,
             tailscale: true,
@@ -3499,7 +3721,7 @@ mod tests {
         };
         apply_wrapper_request(&mut selection, &secret);
         let profile = selection.profile_for(&["claude".into()]);
-        assert_eq!(profile.grants.allow_private_hosts, ["192.168.0.90"]);
+        assert_eq!(profile.grants.allow_private_hosts, ["192.168.0.90:49374"]);
         assert_eq!(
             profile.grants.secret_hosts.get("AI_MEMORY_AUTH_TOKEN"),
             Some(&"192.168.0.90".into())

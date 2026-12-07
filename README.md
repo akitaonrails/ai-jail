@@ -301,7 +301,12 @@ strictest mode:
 `--allow-host HOST` (repeatable, or `allow_hosts = [...]` in trusted config)
 enables filtered egress instead: the sandbox keeps no route off the host
 except a built-in CONNECT proxy that dials exactly the listed hosts — an
-entry matches the host itself and its subdomains. On Linux the fence is a
+entry matches the host itself and its subdomains, on ports 443 and 80. Any
+other port has to be named in the entry, and then only that port opens:
+`github.com:22` for SSH, `[2001:db8::1]:8443` for an IPv6 address (the
+brackets keep its colons from being read as a port). An entry ai-jail cannot
+read refuses the launch. The interactive prompt (`--prompt-hosts`) only ever
+opens 443 and 80. On Linux the fence is a
 private network namespace whose only reachable endpoint is an in-sandbox
 bridge; on macOS it is a seatbelt endpoint rule allowing outbound only to
 the proxy's loopback port. It is TCP/CONNECT-only:
@@ -541,6 +546,20 @@ each needs a cgroup the user does not own:
 processes of the same user do not count against the sandbox's limit
 (`tests/rlimit_values.rs` checks it).
 
+### Protecting `.git/hooks` and `.git/config`: `--protect-git-metadata`
+
+Inside a normal writable project, `.git/` is writable so the agent can stage
+and commit changes. Pass `--protect-git-metadata` (or set
+`protect_git_metadata = true` in `~/.config/ai-jail/config.toml`, or enable
+`Protect .git hooks & config` in **Additional capabilities**; override for a
+trusted maintenance launch with `--no-protect-git-metadata`) to deny writes to
+`.git/hooks`, `.git/config`, `config.worktree`, and `.gitmodules` while keeping
+objects, refs, and the index writable for commits. Untrusted project policy can
+turn this restriction on, never off. On macOS, Seatbelt path regexes also cover
+absent files and `.git` directory renames; on Linux, read-only bind mounts
+block in-place edits and replacement over the mounted paths (use `--ro-map .git`
+or `--lockdown` when untrusted code must not rename `.git`).
+
 ### Dev toolchains
 
 `--toolchains` / `--no-toolchains` (on by default, **Linux only** — macOS
@@ -766,17 +785,17 @@ flag is CLI-only; no configuration key enables it.
 {"v":1,"ts":"2026-10-10T21:04:05Z","run_id":"9f2c…","host":"api.anthropic.com","port":443,"verdict":"allow","reason":"in-allowlist","bytes_up":5120,"bytes_down":88213,"duration_ms":4031}
 ```
 
-| Field                            | Meaning                                                                                                                                                                                                                                                                                            |
-| -------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `v`                              | line format version, `1`                                                                                                                                                                                                                                                                           |
-| `ts`                             | RFC 3339 UTC time the connection ended                                                                                                                                                                                                                                                             |
-| `run_id`                         | 32 hex characters, the same for every line of one launch                                                                                                                                                                                                                                           |
-| `host`, `port`                   | the requested target; `null` when no request was parsed                                                                                                                                                                                                                                            |
-| `verdict`                        | `allow`, `deny` (refused by policy) or `error` (the connection failed: a malformed or oversized request, or an upstream or client that could not be reached or written to)                                                                                                                         |
-| `reason`                         | why: `in-allowlist`, `secret-termination`, `prompt-allow`; `not-in-allowlist`, `forbidden-address-range`, `prompt-deny`, `prompt-no-answer`; `connection-cap`, `request-too-large`, `malformed-request`, `method-not-allowed`, `client-read-failed`, `upstream-unreachable`, `client-write-failed` |
-| `bytes_up`, `bytes_down`         | bytes relayed to and from the upstream, counted even when the transfer ends early                                                                                                                                                                                                                  |
-| `duration_ms`                    | from accept to close                                                                                                                                                                                                                                                                               |
-| `upstream_host`, `upstream_port` | only on a `secret-termination` line: the host and port the proxy itself dialed over TLS                                                                                                                                                                                                            |
+| Field                            | Meaning                                                                                                                                                                                                                                                                                                                |
+| -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `v`                              | line format version, `1`                                                                                                                                                                                                                                                                                               |
+| `ts`                             | RFC 3339 UTC time the connection ended                                                                                                                                                                                                                                                                                 |
+| `run_id`                         | 32 hex characters, the same for every line of one launch                                                                                                                                                                                                                                                               |
+| `host`, `port`                   | the requested target; `null` when no request was parsed                                                                                                                                                                                                                                                                |
+| `verdict`                        | `allow`, `deny` (refused by policy) or `error` (the connection failed: a malformed or oversized request, or an upstream or client that could not be reached or written to)                                                                                                                                             |
+| `reason`                         | why: `in-allowlist`, `secret-termination`, `prompt-allow`; `not-in-allowlist`, `port-not-allowed`, `forbidden-address-range`, `prompt-deny`, `prompt-no-answer`; `connection-cap`, `request-too-large`, `malformed-request`, `method-not-allowed`, `client-read-failed`, `upstream-unreachable`, `client-write-failed` |
+| `bytes_up`, `bytes_down`         | bytes relayed to and from the upstream, counted even when the transfer ends early                                                                                                                                                                                                                                      |
+| `duration_ms`                    | from accept to close                                                                                                                                                                                                                                                                                                   |
+| `upstream_host`, `upstream_port` | only on a `secret-termination` line: the host and port the proxy itself dialed over TLS                                                                                                                                                                                                                                |
 
 Adding a field keeps `v`; removing, renaming, retyping or re-meaning one
 increments it. No request content is ever logged: no path, query, method,
