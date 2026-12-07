@@ -3726,14 +3726,15 @@ mod tests {
                     "/bin/sh",
                     "-c",
                     "set -eu; \
-                     if printf x > .git/hooks/pre-commit 2>/dev/null; then exit 10; fi; \
-                     if printf x >> .git/config 2>/dev/null; then exit 11; fi; \
-                     if printf x > .gitmodules 2>/dev/null; then exit 12; fi; \
+                     if (printf x > .git/hooks/pre-commit) 2>/dev/null; then exit 10; fi; \
+                     if (printf x >> .git/config) 2>/dev/null; then exit 11; fi; \
+                     if (printf x > .gitmodules) 2>/dev/null; then exit 12; fi; \
                      printf blob > .git/objects/probe; \
                      /bin/cat .git/config >/dev/null; \
                      /bin/mv .git .git.bak; \
-                     /bin/mkdir -p .git/hooks; \
-                     if printf x > .git/hooks/pre-commit 2>/dev/null; then exit 13; fi",
+                     /bin/mkdir .git; \
+                     if /bin/mkdir .git/hooks 2>/dev/null; then exit 13; fi; \
+                     if (printf x > .git/config) 2>/dev/null; then exit 14; fi",
                 ])
                 .current_dir(&canonical)
                 .output()
@@ -3744,7 +3745,8 @@ mod tests {
                 output.status,
                 String::from_utf8_lossy(&output.stderr)
             );
-            assert!(!canonical.join(".git/hooks/pre-commit").exists());
+            assert!(!canonical.join(".git/hooks").exists());
+            assert!(!canonical.join(".git/config").exists());
             assert!(!canonical.join(".gitmodules").exists());
             assert_eq!(
                 std::fs::read_to_string(canonical.join(".git.bak/config"))
