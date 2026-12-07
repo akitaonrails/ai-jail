@@ -35,6 +35,41 @@ pub fn check() -> Result<(), String> {
     }
 }
 
+const NESTED_MSG: &str = "ai-jail is already running inside a macOS \
+    sandbox (Seatbelt cannot be nested). Run ai-jail from an unsandboxed \
+    shell, or disable the outer sandbox.";
+
+unsafe extern "C" {
+    // <sandbox.h>; variadic tail unused. Returns non-zero when the pid is
+    // sandboxed (verified: 0 unsandboxed, 1 under sandbox-exec).
+    fn sandbox_check(pid: i32, operation: *const u8, kind: i32, ...) -> i32;
+}
+
+fn already_sandboxed() -> bool {
+    // SANDBOX_FILTER_NONE = 0, NULL operation: "is this pid sandboxed".
+    unsafe {
+        sandbox_check(std::process::id() as i32, std::ptr::null(), 0) != 0
+    }
+}
+
+/// Seatbelt cannot nest: `sandbox-exec` inside a sandboxed process fails
+/// with `sandbox_apply: Operation not permitted`. Fail fast with a clear
+/// message; a dry run only gets a warning since it applies nothing.
+pub fn check_not_nested(dry_run: bool) -> Result<Option<&'static str>, String> {
+    nested_decision(already_sandboxed(), dry_run)
+}
+
+fn nested_decision(
+    sandboxed: bool,
+    dry_run: bool,
+) -> Result<Option<&'static str>, String> {
+    match (sandboxed, dry_run) {
+        (false, _) => Ok(None),
+        (true, true) => Ok(Some(NESTED_MSG)),
+        (true, false) => Err(NESTED_MSG.into()),
+    }
+}
+
 pub fn platform_notes(config: &Config) {
     output::warn(
         "macOS backend uses deprecated sandbox-exec; treat this as legacy containment.",
@@ -330,7 +365,7 @@ fn build_profile(
 }
 
 fn canonicalize_or_keep(p: &Path) -> PathBuf {
-    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+    super::canonicalize_existing_prefix(p)
 }
 
 /// Append one character to an SBPL-string-escaped output. Shared
@@ -464,14 +499,25 @@ fn generate_sbpl_profile_for_tty(
     // without the write deny, a `--mask`ed project file the agent cannot read
     // could still be overwritten blindly through the project write allowance.
     write_deny_paths.extend(mask_patterns);
-    write_deny_paths.extend(
-        config
-            .ro_maps
-            .iter()
-            .chain(config.overlay_maps.iter())
-            .filter(|p| super::path_exists(p))
-            .cloned(),
-    );
+    for p in &config.ro_maps {
+        let source = crate::config::map_source(p);
+        if !super::path_exists(&source) {
+            output::warn(&format!(
+                "Map: {} does not exist; read grant skipped, write deny applied",
+                source.display()
+            ));
+        }
+        write_deny_paths.push(source);
+    }
+    for p in &config.overlay_maps {
+        if !super::path_exists(p) {
+            output::warn(&format!(
+                "Overlay map: {} does not exist; read grant skipped, write deny applied",
+                p.display()
+            ));
+        }
+        write_deny_paths.push(p.clone());
+    }
     let devin_installation_paths = devin_installation_write_denies(config);
 
     let mut profile = String::new();
@@ -3009,12 +3055,17 @@ mod tests {
         };
         let project = PathBuf::from("/tmp/test-project");
         let profile = generate_sbpl_profile(&config, &project);
-        assert!(profile.contains(
-            "(deny file-read* (subpath \"/tmp/test-project/.env\"))"
-        ));
-        assert!(profile.contains(
-            "(deny file-write* (subpath \"/tmp/test-project/.env\"))"
-        ));
+        let env_path = sbpl_path(&project.join(".env"));
+        assert!(
+            profile.contains(&format!(
+                "(deny file-read* (subpath \"{env_path}\"))"
+            ))
+        );
+        assert!(
+            profile.contains(&format!(
+                "(deny file-write* (subpath \"{env_path}\"))"
+            ))
+        );
     }
 
     #[test]
@@ -3172,10 +3223,10 @@ mod tests {
         let profile = generate_sbpl_profile(&config, &project);
         assert!(!profile.contains("(allow network-outbound)"));
         assert!(!profile.contains("(allow file-read*)\n"));
-        assert!(
-            profile
-                .contains("(allow file-read* (subpath \"/tmp/test-project\"))")
-        );
+        assert!(profile.contains(&format!(
+            "(allow file-read* (subpath \"{}\"))",
+            sbpl_path(&project)
+        )));
         // Lockdown should have no path-based write allowances (project, dotfiles, tmp)
         // but still allows device writes (/dev/null etc.) and PTY writes
         assert!(profile.contains("no host file-write allowances"));
@@ -3260,6 +3311,15 @@ mod tests {
             )),
             "regex must not be an unbounded prefix"
         );
+    }
+
+    #[test]
+    fn nested_sandbox_fails_fast_but_dry_run_only_warns() {
+        assert_eq!(nested_decision(false, false), Ok(None));
+        assert_eq!(nested_decision(false, true), Ok(None));
+        let err = nested_decision(true, false).unwrap_err();
+        assert!(err.contains("already running inside a macOS sandbox"));
+        assert_eq!(nested_decision(true, true), Ok(Some(NESTED_MSG)));
     }
 
     #[test]
@@ -3380,6 +3440,91 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn absent_ro_and_overlay_maps_still_emit_write_denies_after_project_allow()
+    {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "ai-jail-seatbelt-absent-ro-map-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let real_project = root.join("real-project");
+        let link_project = root.join("link-project");
+        std::fs::create_dir_all(&real_project).unwrap();
+        std::os::unix::fs::symlink(&real_project, &link_project).unwrap();
+        let _home = EnvVarGuard::set("HOME", &root);
+
+        let absent_ro = link_project.join("absent.ro");
+        let absent_overlay = link_project.join("absent-vendor");
+        let absent_deny = link_project.join("nested/blocked");
+        let config = Config {
+            ro_maps: vec![absent_ro],
+            overlay_maps: vec![absent_overlay],
+            deny_paths: vec![absent_deny],
+            ..Config::default()
+        };
+        let profile = generate_sbpl_profile(&config, &link_project);
+        let canonical_project = std::fs::canonicalize(&real_project).unwrap();
+
+        let allow_project = format!(
+            "(allow file-write* (subpath \"{}\"))",
+            sbpl_escape(canonical_project.to_string_lossy().as_ref())
+        );
+        let deny_ro = format!(
+            "(deny file-write* (subpath \"{}\"))",
+            sbpl_escape(
+                canonical_project
+                    .join("absent.ro")
+                    .to_string_lossy()
+                    .as_ref()
+            )
+        );
+        let deny_overlay = format!(
+            "(deny file-write* (subpath \"{}\"))",
+            sbpl_escape(
+                canonical_project
+                    .join("absent-vendor")
+                    .to_string_lossy()
+                    .as_ref()
+            )
+        );
+        let deny_nested_read = format!(
+            "(deny file-read* (subpath \"{}\"))",
+            sbpl_escape(
+                canonical_project
+                    .join("nested/blocked")
+                    .to_string_lossy()
+                    .as_ref()
+            )
+        );
+        let deny_nested_write = format!(
+            "(deny file-write* (subpath \"{}\"))",
+            sbpl_escape(
+                canonical_project
+                    .join("nested/blocked")
+                    .to_string_lossy()
+                    .as_ref()
+            )
+        );
+
+        let allow_at = profile
+            .find(&allow_project)
+            .expect("project write allowance present");
+        let deny_ro_at = profile
+            .find(&deny_ro)
+            .expect("absent ro_map write deny present on canonical target");
+        let deny_overlay_at = profile.find(&deny_overlay).expect(
+            "absent overlay_map write deny present on canonical target",
+        );
+        assert!(deny_ro_at > allow_at);
+        assert!(deny_overlay_at > allow_at);
+        assert!(profile.contains(&deny_nested_read));
+        assert!(profile.contains(&deny_nested_write));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -3999,7 +4144,7 @@ mod tests {
     fn read_paths_include_project() {
         let project = PathBuf::from("/tmp/test-project");
         let paths = macos_read_paths(&Config::default(), &project);
-        assert!(paths.contains(&project));
+        assert!(paths.contains(&canonicalize_or_keep(&project)));
     }
 
     #[test]

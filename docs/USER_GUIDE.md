@@ -474,6 +474,15 @@ changing configuration. Automation should pass every intended grant and
 restriction explicitly on each launch. Pending required wrapper requests fail
 with their distinct noninteractive exit code instead of becoming authority.
 
+## Running inside another macOS sandbox
+
+Seatbelt cannot be nested. If ai-jail starts inside a process that is already
+sandboxed (another ai-jail, or an agent's own sandbox), it exits with code 5
+(`backend_unavailable`) and "already running inside a macOS sandbox" instead of
+letting `sandbox-exec` fail with `sandbox_apply: Operation not permitted`. Run
+ai-jail from an unsandboxed shell, or disable the outer sandbox. `--dry-run`
+only warns and still prints the profile. Linux is unaffected.
+
 ## Linked worktrees
 
 By default the saved policy is keyed by the canonical path of the directory

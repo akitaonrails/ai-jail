@@ -206,6 +206,34 @@ pub struct LaunchCommand {
     pub args: Vec<String>,
 }
 
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) fn canonicalize_existing_prefix(p: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(p) {
+        return canonical;
+    }
+    // Resolve the deepest existing ancestor and re-attach the absent tail
+    // so rules naming not-yet-created paths under symlinked parents (such
+    // as /tmp -> /private/tmp on macOS) match kernel-resolved paths. If
+    // the absent tail contains `..`, `Path::file_name()` yields `None` and
+    // we fall back without unsoundly collapsing `..`.
+    let mut tail = Vec::new();
+    let mut cur = p;
+    while let (Some(parent), Some(name)) = (cur.parent(), cur.file_name()) {
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        tail.push(name);
+        if let Ok(mut base) = std::fs::canonicalize(parent) {
+            for part in tail.into_iter().rev() {
+                base.push(part);
+            }
+            return base;
+        }
+        cur = parent;
+    }
+    p.to_path_buf()
+}
+
 const BROWSER_COMMANDS: &[&str] = &[
     "chromium",
     "chromium-browser",
@@ -1831,6 +1859,16 @@ pub fn check() -> Result<(), String> {
     {
         seatbelt::check()
     }
+}
+
+/// macOS only: refuse to nest Seatbelt (no-op on Linux).
+pub fn check_not_nested(dry_run: bool) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    if let Some(warning) = seatbelt::check_not_nested(dry_run)? {
+        output::warn(warning);
+    }
+    let _ = dry_run;
+    Ok(())
 }
 
 pub fn prepare() -> Result<SandboxGuard, String> {
@@ -4028,6 +4066,46 @@ mod tests {
         )));
         assert!(!command_is_mise_wrapper(&config("sh")));
         assert!(!command_is_mise_wrapper(&Config::default()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn canonicalize_existing_prefix_resolves_symlinked_ancestors_for_absent_tails()
+     {
+        let root = std::env::temp_dir().join(format!(
+            "ai-jail-canon-prefix-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let real = root.join("real");
+        let link = root.join("link");
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let canonical_real = std::fs::canonicalize(&real).unwrap();
+
+        // Single absent leaf under symlinked parent.
+        assert_eq!(
+            canonicalize_existing_prefix(&link.join("blocked")),
+            canonical_real.join("blocked")
+        );
+        // Multi-segment absent tail (including interior `.`).
+        assert_eq!(
+            canonicalize_existing_prefix(&link.join("a/./b/c")),
+            canonical_real.join("a/b/c")
+        );
+        // `..` after an existing symlink resolves through the symlink target.
+        assert_eq!(
+            canonicalize_existing_prefix(&link.join("../sibling")),
+            canonical_real.parent().unwrap().join("sibling")
+        );
+        // `..` after an absent segment is never lexically collapsed.
+        let unresolvable = link.join("absent/../x");
+        assert_eq!(canonicalize_existing_prefix(&unresolvable), unresolvable);
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }
