@@ -206,7 +206,6 @@ pub struct LaunchCommand {
     pub args: Vec<String>,
 }
 
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub(crate) fn canonicalize_existing_prefix(p: &Path) -> PathBuf {
     if let Ok(canonical) = std::fs::canonicalize(p) {
         return canonical;
