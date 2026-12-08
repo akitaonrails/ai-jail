@@ -654,6 +654,12 @@ fn setup(
             if confirm("Pull requests read/write [y/N]: ")? {
                 scopes.push("pull_requests:write".into());
             }
+            if confirm("Checks read-only [y/N]: ")? {
+                scopes.push("checks:read".into());
+            }
+            if confirm("Actions read-only [y/N]: ")? {
+                scopes.push("actions:read".into());
+            }
             persistent_metadata =
                 Some((scopes.clone(), Some("one hour from launch".into())));
             let provisional = Binding {
@@ -948,6 +954,23 @@ fn fetch_repository_id(binding: &Binding, token: &str) -> Result<u64, String> {
         .ok_or_else(|| "Forge repository response has no numeric ID".into())
 }
 
+fn validate_github_app_permission(scope: &str) -> Result<(&str, &str), String> {
+    let (name, access) = scope
+        .split_once(':')
+        .ok_or_else(|| "Invalid stored GitHub App permission".to_string())?;
+    let allowed = match name {
+        "contents" | "issues" | "pull_requests" => {
+            matches!(access, "read" | "write")
+        }
+        "checks" | "actions" => access == "read",
+        _ => false,
+    };
+    if !allowed {
+        return Err("Invalid stored GitHub App permission".into());
+    }
+    Ok((name, access))
+}
+
 fn mint_github_token(
     binding: &Binding,
     app_id: u64,
@@ -957,14 +980,7 @@ fn mint_github_token(
     let jwt = github_jwt(app_id, pem)?;
     let mut permissions = serde_json::Map::new();
     for scope in &binding.scopes {
-        let (name, access) = scope.split_once(':').ok_or_else(|| {
-            "Invalid stored GitHub App permission".to_string()
-        })?;
-        if !matches!(name, "contents" | "issues" | "pull_requests")
-            || !matches!(access, "read" | "write")
-        {
-            return Err("Invalid stored GitHub App permission".into());
-        }
+        let (name, access) = validate_github_app_permission(scope)?;
         permissions.insert(name.into(), access.into());
     }
     let mut body = serde_json::Map::new();
@@ -2146,6 +2162,77 @@ mod tests {
         let sent = request.recv().unwrap();
         assert!(sent.contains(r#""repository_ids":[42]"#), "{sent}");
         assert!(!sent.contains(r#""repositories""#), "{sent}");
+    }
+
+    #[test]
+    fn github_app_permission_allowlist_permits_readonly_ci_and_rejects_escalation()
+     {
+        for allowed in [
+            ("contents:read", "contents", "read"),
+            ("contents:write", "contents", "write"),
+            ("issues:read", "issues", "read"),
+            ("issues:write", "issues", "write"),
+            ("pull_requests:read", "pull_requests", "read"),
+            ("pull_requests:write", "pull_requests", "write"),
+            ("checks:read", "checks", "read"),
+            ("actions:read", "actions", "read"),
+        ] {
+            assert_eq!(
+                validate_github_app_permission(allowed.0),
+                Ok((allowed.1, allowed.2))
+            );
+        }
+        for rejected in [
+            "checks:write",
+            "actions:write",
+            "administration:read",
+            "workflows:write",
+            "contents:admin",
+            "contents",
+        ] {
+            assert!(
+                validate_github_app_permission(rejected).is_err(),
+                "unexpectedly allowed {rejected}"
+            );
+        }
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn github_app_token_request_allows_readonly_ci_scopes_and_refuses_writes() {
+        let pem = include_str!("../tests/fixtures/test-only-key.pem");
+        let (origin, request) = fake_http_mint();
+        let mut launch = binding(Provider::GithubApp);
+        launch.origin = origin;
+        launch.repository_id = 42;
+        launch.scopes = vec![
+            "contents:read".into(),
+            "checks:read".into(),
+            "actions:read".into(),
+        ];
+        mint_github_token(&launch, 123, 456, pem).unwrap();
+        let sent = request.recv().unwrap();
+        assert!(sent.contains(r#""contents":"read""#), "{sent}");
+        assert!(sent.contains(r#""checks":"read""#), "{sent}");
+        assert!(sent.contains(r#""actions":"read""#), "{sent}");
+
+        for forbidden in [
+            "checks:write",
+            "actions:write",
+            "administration:read",
+            "workflows:write",
+        ] {
+            let mut denied = binding(Provider::GithubApp);
+            denied.scopes = vec!["contents:read".into(), forbidden.into()];
+            let err = match mint_github_token(&denied, 123, 456, pem) {
+                Ok(_) => panic!("forbidden scope {forbidden} was accepted"),
+                Err(err) => err,
+            };
+            assert!(
+                err.contains("Invalid stored GitHub App permission"),
+                "{forbidden}: {err}"
+            );
+        }
     }
 
     fn binding(provider: Provider) -> Binding {

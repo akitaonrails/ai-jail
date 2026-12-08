@@ -52,8 +52,10 @@ settings → GitHub Apps → New GitHub App**:
 
 1. Give the App no webhook and no callback URL. It does not use browser OAuth.
 2. Select only the repository permissions needed. The setup prompts separately
-   select Contents read or write, Issues write, and Pull requests write. The App
-   must allow the selected permissions, but does not need the unselected ones.
+   select Contents read or write, Issues write, Pull requests write, and
+   read-only Checks and Actions (for inspecting CI status and workflow logs).
+   The App must allow the selected permissions, but does not need the
+   unselected ones.
 3. Set installation access to **Only on this account**, create the App, install
    it for **Only select repositories**, and select this repository.
 4. Generate a private key and protect the downloaded PEM with mode `0600`.
@@ -75,6 +77,8 @@ Select only the GitHub permissions this jail needs.
 Repository contents: read-only [1] or read/write [2]: 2
 Issues read/write [y/N]: n
 Pull requests read/write [y/N]: y
+Checks read-only [y/N]: y
+Actions read-only [y/N]: n
 ✓ AJ-FORGE-SAVE-001 Forge access saved outside the checkout
   /home/me/.config/ai-jail/forges/<project-id>.toml
   Repository ID: 123456789
