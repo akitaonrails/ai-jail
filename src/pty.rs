@@ -115,6 +115,48 @@ fn restore_mode(saved: &Termios) {
     let _ = termios::tcsetattr(&stdin, SetArg::TCSANOW, saved);
 }
 
+/// Report (and consume) a pending stop of `pid`. It never reaps an exited
+/// child: `wait_child_status` must still see how the child ended.
+fn take_child_stop(pid: i32) -> bool {
+    // waitid with WSTOPPED but not WEXITED reports only stops, so an
+    // exited child stays waitable. nix 0.29 has no waitid on macOS.
+    let mut info: nix::libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let ret = unsafe {
+        nix::libc::waitid(
+            nix::libc::P_PID,
+            pid as nix::libc::id_t,
+            &mut info,
+            nix::libc::WSTOPPED | nix::libc::WNOHANG,
+        )
+    };
+    ret == 0 && info.si_pid == pid && info.si_code == nix::libc::CLD_STOPPED
+}
+
+/// The child stopped itself (a TUI's Ctrl-Z). Give the terminal back to
+/// the user's shell by stopping ai-jail's own job, and on `fg` restore
+/// raw mode, repaint, and continue the child.
+fn suspend_with_child(pid: i32, saved: &Termios, on_alt_screen: bool) {
+    crate::output::terminal_reset();
+    restore_mode(saved);
+    // kill(0) stops the whole job, as vim does: when ai-jail runs under
+    // a wrapper, the shell only notices the job leader stopping.
+    unsafe {
+        nix::libc::kill(0, nix::libc::SIGTSTP);
+    }
+    // Execution resumes here after SIGCONT (`fg`).
+    let mut raw = saved.clone();
+    termios::cfmakeraw(&mut raw);
+    let _ = termios::tcsetattr(std::io::stdin(), SetArg::TCSANOW, &raw);
+    if on_alt_screen {
+        write_all_raw(nix::libc::STDOUT_FILENO, b"\x1b[?1049h");
+    }
+    // A SIGWINCH repaints from vt100 and makes the child redraw too.
+    set_sigwinch_pending();
+    unsafe {
+        nix::libc::kill(-pid, nix::libc::SIGCONT);
+    }
+}
+
 struct RawModeGuard(Option<Termios>);
 
 impl RawModeGuard {
@@ -523,6 +565,10 @@ impl<'a> IoLoop<'a> {
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the child pid and saved termios are read once for job control"
+)]
 fn io_loop(
     master: &OwnedFd,
     dimensions: (u16, u16),
@@ -531,6 +577,8 @@ fn io_loop(
     terminal_appearance: bool,
     status_bar: bool,
     stdin_is_tty: bool,
+    child_pid: i32,
+    saved_termios: Option<&Termios>,
 ) {
     let stdin_fd = std::io::stdin().as_raw_fd();
     let master_raw = master.as_raw_fd();
@@ -559,6 +607,13 @@ fn io_loop(
         fds.push(PollFd::new(stdin_bfd, PollFlags::POLLIN));
     }
     loop {
+        // Only an interactive terminal has a shell job to hand back.
+        if let Some(saved) = saved_termios
+            && take_child_stop(child_pid)
+        {
+            let on_alt = state.parser.screen().alternate_screen();
+            suspend_with_child(child_pid, saved, on_alt);
+        }
         state.handle_sigwinch();
         state.flush_input_escape();
 
@@ -1964,11 +2019,12 @@ fn run_with_passthrough(
     // Only interactive stdin needs raw mode. A pipe/file stays inherited by
     // the child, including its natural EOF, while output still uses the PTY.
     let stdin_is_tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
-    let raw_mode_guard = if stdin_is_tty {
-        Some(RawModeGuard::new(enter_raw_mode()?))
+    let saved_termios = if stdin_is_tty {
+        Some(enter_raw_mode()?)
     } else {
         None
     };
+    let raw_mode_guard = saved_termios.clone().map(RawModeGuard::new);
 
     // Configure terminal stdio without replacing redirected stdin.
     let slave_raw = slave.as_raw_fd();
@@ -2015,6 +2071,8 @@ fn run_with_passthrough(
         terminal_appearance,
         status_bar,
         stdin_is_tty,
+        pid,
+        saved_termios.as_ref(),
     );
 
     // Clean up
@@ -2050,6 +2108,50 @@ fn real_term_size() -> Option<(u16, u16)> {
 
 #[cfg(test)]
 mod tests {
+    /// Start `script` under `sh` and wait until `take_child_stop` reports a
+    /// stop or two seconds pass.
+    fn wait_for_stop(child: &std::process::Child) -> bool {
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if super::take_child_stop(child.id() as i32) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        false
+    }
+
+    #[test]
+    fn take_child_stop_sees_a_self_stopped_child_once() {
+        // A TUI's Ctrl-Z stops the child with SIGSTOP; SIGTSTP would be
+        // discarded because the child's process group is orphaned.
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "kill -STOP $$; exit 7"])
+            .spawn()
+            .unwrap();
+        assert!(wait_for_stop(&child), "stop not reported");
+        assert!(
+            !super::take_child_stop(child.id() as i32),
+            "one stop must be reported once"
+        );
+        unsafe {
+            nix::libc::kill(child.id() as i32, nix::libc::SIGCONT);
+        }
+        // The stop check never reaps, so the real exit status survives.
+        assert_eq!(child.wait().unwrap().code(), Some(7));
+    }
+
+    #[test]
+    fn take_child_stop_never_reaps_an_exited_child() {
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 3"])
+            .spawn()
+            .unwrap();
+        assert!(!wait_for_stop(&child), "exit reported as a stop");
+        assert_eq!(child.wait().unwrap().code(), Some(3));
+    }
+
     #[test]
     fn vt100_screen_tracks_content() {
         let mut parser = vt100::Parser::new(24, 80, 0);
