@@ -458,6 +458,18 @@ draft away. `Save changes` persists the profile directly and does not launch a
 jail. While editing a nested picker, `Esc` first closes input or returns to the
 access overview; it does not mistake ordinary navigation for an exit request.
 
+## Suspending an interactive command
+
+When the command stops itself and ai-jail leads a foreground shell job, the
+PTY proxy returns the terminal to the shell. Run `fg` to resume the command.
+A background resume waits for the shell to return the terminal.
+
+If a waiting wrapper leads the shell job, ai-jail resumes the command so it
+can keep taking input. To use `fg` through a wrapper, have it launch ai-jail
+with `exec`. The proxy can see a stop only from its direct child. On Linux,
+that child is Bubblewrap, so an application stop inside Bubblewrap may not
+reach the proxy. Redirected stdin keeps its pipe or file.
+
 ## Plain-terminal and noninteractive behavior
 
 `TERM=dumb` uses a sequential text fallback instead of the alternate-screen

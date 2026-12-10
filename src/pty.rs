@@ -24,7 +24,9 @@
 //! `--terminal-passthrough` restores raw TUI terminal behavior.
 
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+use nix::sys::signal::{self, Signal};
 use nix::sys::termios::{self, SetArg, Termios};
+use nix::unistd::Pid;
 use std::os::unix::io::{AsRawFd, BorrowedFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
@@ -115,62 +117,87 @@ fn restore_mode(saved: &Termios) {
     let _ = termios::tcsetattr(&stdin, SetArg::TCSANOW, saved);
 }
 
-/// Report (and consume) a pending stop of `pid`. It never reaps an exited
-/// child: `wait_child_status` must still see how the child ended.
-fn take_child_stop(pid: i32) -> bool {
-    // waitid with WSTOPPED but not WEXITED reports only stops, so an
-    // exited child stays waitable. nix 0.29 has no waitid on macOS.
+/// Consume a stop notification without reaping an exited child.
+fn take_child_stop(pid: Pid) -> bool {
+    if pid.as_raw() <= 0 {
+        return false;
+    }
+    // SAFETY: zeroed fields are valid for this libc struct and give
+    // WNOHANG calls without an event a distinguishable initial state.
     let mut info: nix::libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY: info is writable for the duration of the waitid call.
     let ret = unsafe {
         nix::libc::waitid(
             nix::libc::P_PID,
-            pid as nix::libc::id_t,
+            pid.as_raw() as nix::libc::id_t,
             &mut info,
             nix::libc::WSTOPPED | nix::libc::WNOHANG,
         )
     };
-    ret == 0 && info.si_pid == pid && info.si_code == nix::libc::CLD_STOPPED
+    // SAFETY: CLD_STOPPED selects the child status fields of siginfo_t.
+    ret == 0
+        && info.si_code == nix::libc::CLD_STOPPED
+        && unsafe { info.si_pid() } == pid.as_raw()
 }
 
-/// The child stopped itself (a TUI's Ctrl-Z). Give the terminal back to
-/// the user's shell by stopping ai-jail's own job, and on `fg` restore
-/// raw mode, repaint, and continue the child.
-fn suspend_with_child(pid: i32, saved: &Termios, on_alt_screen: bool) {
-    crate::output::terminal_reset();
-    restore_mode(saved);
-    // kill(0) stops the whole job, as vim does: when ai-jail runs under
-    // a wrapper, the shell only notices the job leader stopping.
-    unsafe {
-        nix::libc::kill(0, nix::libc::SIGTSTP);
-    }
-    // Execution resumes here after SIGCONT (`fg`).
-    let mut raw = saved.clone();
-    termios::cfmakeraw(&mut raw);
-    let _ = termios::tcsetattr(std::io::stdin(), SetArg::TCSANOW, &raw);
-    if on_alt_screen {
-        write_all_raw(nix::libc::STDOUT_FILENO, b"\x1b[?1049h");
-    }
-    // A SIGWINCH repaints from vt100 and makes the child redraw too.
-    set_sigwinch_pending();
-    unsafe {
-        nix::libc::kill(-pid, nix::libc::SIGCONT);
-    }
+fn owns_foreground_terminal() -> nix::Result<bool> {
+    let group = nix::unistd::getpgrp();
+    Ok(nix::unistd::tcgetpgrp(std::io::stdin())? == group
+        && nix::unistd::tcgetpgrp(std::io::stdout())? == group)
 }
 
-struct RawModeGuard(Option<Termios>);
+fn is_foreground_shell_job() -> bool {
+    let group = nix::unistd::getpgrp();
+    let parent = nix::unistd::getppid();
+    // Restrict handoff to a job we lead, with a supervising shell in the
+    // same session outside our group. A waiting wrapper that owns the job
+    // would hide a self-stop from its shell.
+    group == nix::unistd::getpid()
+        && owns_foreground_terminal() == Ok(true)
+        && nix::unistd::getsid(None)
+            .is_ok_and(|sid| nix::unistd::getsid(Some(parent)) == Ok(sid))
+        && nix::unistd::getpgid(Some(parent)).is_ok_and(|pgrp| pgrp != group)
+}
+
+struct RawModeGuard {
+    saved: Termios,
+    active: bool,
+}
 
 impl RawModeGuard {
     fn new(saved: Termios) -> Self {
-        Self(Some(saved))
+        Self {
+            saved,
+            active: true,
+        }
+    }
+
+    fn pause(&mut self) -> nix::Result<()> {
+        termios::tcsetattr(std::io::stdin(), SetArg::TCSANOW, &self.saved)?;
+        self.active = false;
+        Ok(())
+    }
+
+    fn resume(&mut self) -> nix::Result<()> {
+        let mut raw = self.saved.clone();
+        termios::cfmakeraw(&mut raw);
+        termios::tcsetattr(std::io::stdin(), SetArg::TCSANOW, &raw)?;
+        self.active = true;
+        Ok(())
     }
 }
 
 impl Drop for RawModeGuard {
     fn drop(&mut self) {
-        if let Some(saved) = self.0.take() {
-            restore_mode(&saved);
+        if self.active {
+            restore_mode(&self.saved);
         }
     }
+}
+
+struct InteractiveChild<'a> {
+    pid: Pid,
+    terminal: &'a mut RawModeGuard,
 }
 
 fn set_initial_size(fd: &OwnedFd, rows: u16, cols: u16) {
@@ -565,10 +592,41 @@ impl<'a> IoLoop<'a> {
     }
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the child pid and saved termios are read once for job control"
-)]
+fn suspend_with_child(
+    child: &mut InteractiveChild<'_>,
+    state: &mut IoLoop<'_>,
+) -> nix::Result<bool> {
+    child.terminal.pause()?;
+    if state.appearance.mode_enabled {
+        write_all_raw(state.stdout, b"\x1b[?2031l");
+    }
+    crate::output::terminal_reset();
+
+    // Stop only our process. With a direct foreground shell job, this is
+    // sufficient for the shell to reclaim the terminal.
+    signal::raise(Signal::SIGTSTP)?;
+
+    // If resumed with bg, leave terminal modes and input with the shell
+    // until it brings this job to the foreground. An interrupted launch
+    // must still continue its child long enough to receive the signal.
+    while !owns_foreground_terminal()? {
+        if crate::signals::cancellation_signal().is_some() {
+            return Ok(false);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    child.terminal.resume()?;
+    if state.parser.screen().alternate_screen() {
+        write_all_raw(state.stdout, b"\x1b[?1049h");
+    }
+    if state.appearance.mode_enabled {
+        write_all_raw(state.stdout, b"\x1b[?2031h");
+    }
+    set_sigwinch_pending();
+    state.handle_sigwinch();
+    Ok(true)
+}
+
 fn io_loop(
     master: &OwnedFd,
     dimensions: (u16, u16),
@@ -576,10 +634,9 @@ fn io_loop(
     terminal_passthrough: bool,
     terminal_appearance: bool,
     status_bar: bool,
-    stdin_is_tty: bool,
-    child_pid: i32,
-    saved_termios: Option<&Termios>,
+    mut interactive_child: Option<InteractiveChild<'_>>,
 ) {
+    let stdin_is_tty = interactive_child.is_some();
     let stdin_fd = std::io::stdin().as_raw_fd();
     let master_raw = master.as_raw_fd();
     let stdin_bfd = unsafe { BorrowedFd::borrow_raw(stdin_fd) };
@@ -607,12 +664,36 @@ fn io_loop(
         fds.push(PollFd::new(stdin_bfd, PollFlags::POLLIN));
     }
     loop {
-        // Only an interactive terminal has a shell job to hand back.
-        if let Some(saved) = saved_termios
-            && take_child_stop(child_pid)
+        if let Some(child) = &mut interactive_child
+            && take_child_stop(child.pid)
         {
-            let on_alt = state.parser.screen().alternate_screen();
-            suspend_with_child(child_pid, saved, on_alt);
+            let handoff = if is_foreground_shell_job() {
+                suspend_with_child(child, &mut state)
+            } else {
+                if owns_foreground_terminal() == Ok(true) {
+                    crate::output::warn(
+                        "Resuming the stopped command because this launch does not own its shell job. Run ai-jail directly to use fg.",
+                    );
+                }
+                Ok(true)
+            };
+            // The stop was observed on our direct, unreaped child. No
+            // process group or other PID receives the continuation.
+            let _ = signal::kill(child.pid, Signal::SIGCONT);
+            match handoff {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(error) => {
+                    if owns_foreground_terminal() == Ok(true) {
+                        crate::output::warn(&format!(
+                            "PTY job control: {error}"
+                        ));
+                    }
+                    if !child.terminal.active {
+                        return;
+                    }
+                }
+            }
         }
         state.handle_sigwinch();
         state.flush_input_escape();
@@ -2019,12 +2100,11 @@ fn run_with_passthrough(
     // Only interactive stdin needs raw mode. A pipe/file stays inherited by
     // the child, including its natural EOF, while output still uses the PTY.
     let stdin_is_tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
-    let saved_termios = if stdin_is_tty {
-        Some(enter_raw_mode()?)
+    let mut raw_mode_guard = if stdin_is_tty {
+        Some(RawModeGuard::new(enter_raw_mode()?))
     } else {
         None
     };
-    let raw_mode_guard = saved_termios.clone().map(RawModeGuard::new);
 
     // Configure terminal stdio without replacing redirected stdin.
     let slave_raw = slave.as_raw_fd();
@@ -2070,9 +2150,10 @@ fn run_with_passthrough(
         terminal_passthrough,
         terminal_appearance,
         status_bar,
-        stdin_is_tty,
-        pid,
-        saved_termios.as_ref(),
+        raw_mode_guard.as_mut().map(|terminal| InteractiveChild {
+            pid: Pid::from_raw(pid),
+            terminal,
+        }),
     );
 
     // Clean up
@@ -2114,7 +2195,9 @@ mod tests {
         let deadline =
             std::time::Instant::now() + std::time::Duration::from_secs(2);
         while std::time::Instant::now() < deadline {
-            if super::take_child_stop(child.id() as i32) {
+            if super::take_child_stop(nix::unistd::Pid::from_raw(
+                child.id() as i32
+            )) {
                 return true;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -2132,7 +2215,9 @@ mod tests {
             .unwrap();
         assert!(wait_for_stop(&child), "stop not reported");
         assert!(
-            !super::take_child_stop(child.id() as i32),
+            !super::take_child_stop(nix::unistd::Pid::from_raw(
+                child.id() as i32
+            )),
             "one stop must be reported once"
         );
         unsafe {
@@ -2150,6 +2235,164 @@ mod tests {
             .unwrap();
         assert!(!wait_for_stop(&child), "exit reported as a stop");
         assert_eq!(child.wait().unwrap().code(), Some(3));
+    }
+
+    #[test]
+    #[ignore = "standalone subprocess for PTY job-control tests"]
+    fn foreground_job_fixture() {
+        use super::*;
+
+        if std::env::var_os("PTY_TEST_BINARY").is_none() {
+            return;
+        }
+        let pty = nix::pty::openpty(None, None).unwrap();
+        let mut child = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf 'PTY_CHILD_READY\\n'; IFS= read -r input; \
+                 kill -STOP $$; printf 'PTY_CHILD_RESUMED:%s\\n' \"$input\"; exit 7",
+            ])
+            .stdin(pty.slave.try_clone().unwrap())
+            .stdout(pty.slave.try_clone().unwrap())
+            .spawn()
+            .unwrap();
+        drop(pty.slave);
+        let mut mode = RawModeGuard::new(enter_raw_mode().unwrap());
+        io_loop(
+            &pty.master,
+            (24, 80),
+            None,
+            false,
+            false,
+            false,
+            Some(InteractiveChild {
+                pid: Pid::from_raw(child.id() as i32),
+                terminal: &mut mode,
+            }),
+        );
+        assert_eq!(child.wait().unwrap().code(), Some(7));
+    }
+
+    fn check_foreground_job(direct: bool) {
+        use nix::poll::{PollFd, PollFlags, poll};
+        use nix::sys::termios::{LocalFlags, tcgetattr};
+        use std::io::{Read, Write};
+        use std::os::fd::AsFd;
+        use std::os::unix::process::CommandExt;
+        use std::process::{Child, Command};
+        use std::time::{Duration, Instant};
+
+        struct Shell(Child);
+        impl Drop for Shell {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let pty = nix::pty::openpty(None, None).unwrap();
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-i")
+            .env_clear()
+            .env("TERM", "xterm")
+            .env("LC_ALL", "C")
+            .env("PS1", "PTY_DRIVER> ")
+            .env("PTY_TEST_BINARY", std::env::current_exe().unwrap())
+            .stdin(pty.slave.try_clone().unwrap())
+            .stdout(pty.slave.try_clone().unwrap())
+            .stderr(pty.slave);
+        // SAFETY: the forked child only creates a session and acquires
+        // its own fixture terminal before exec.
+        unsafe {
+            command.pre_exec(|| {
+                nix::unistd::setsid()?;
+                if nix::libc::ioctl(
+                    nix::libc::STDIN_FILENO,
+                    nix::libc::TIOCSCTTY as _,
+                    0,
+                ) < 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let _shell = Shell(command.spawn().unwrap());
+        let mut terminal = std::fs::File::from(pty.master);
+        let saved = tcgetattr(&terminal).unwrap();
+        let read_until = |terminal: &mut std::fs::File, expected: &str| {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            let mut transcript = Vec::new();
+            let mut bytes = [0; 4096];
+            while Instant::now() < deadline {
+                let mut fds =
+                    [PollFd::new(terminal.as_fd(), PollFlags::POLLIN)];
+                if poll(&mut fds, 100_u16).unwrap() == 0 {
+                    continue;
+                }
+                let count = terminal.read(&mut bytes).unwrap();
+                transcript.extend_from_slice(&bytes[..count]);
+                if transcript
+                    .windows(expected.len())
+                    .any(|w| w == expected.as_bytes())
+                {
+                    return;
+                }
+            }
+            panic!(
+                "expected {expected:?}, got {:?}",
+                String::from_utf8_lossy(&transcript)
+            );
+        };
+        read_until(&mut terminal, "PTY_DRIVER> ");
+        let command = if direct {
+            "\"$PTY_TEST_BINARY\" --ignored --exact pty::tests::foreground_job_fixture --nocapture\n"
+        } else {
+            "sh -c '\"$PTY_TEST_BINARY\" --ignored --exact pty::tests::foreground_job_fixture --nocapture; :'\n"
+        };
+        terminal.write_all(command.as_bytes()).unwrap();
+        read_until(&mut terminal, "PTY_CHILD_READY");
+        assert!(
+            !tcgetattr(&terminal)
+                .unwrap()
+                .local_flags
+                .contains(LocalFlags::ISIG)
+        );
+
+        terminal.write_all(b"pause\n").unwrap();
+        if !direct {
+            read_until(&mut terminal, "PTY_CHILD_RESUMED:pause");
+            return;
+        }
+        read_until(&mut terminal, "PTY_DRIVER> ");
+        // The shell's line editor can change ECHO and ICANON while waiting
+        // for input. ISIG distinguishes its input mode from proxy raw mode.
+        let mode_bits = LocalFlags::ISIG;
+        assert_eq!(
+            tcgetattr(&terminal).unwrap().local_flags & mode_bits,
+            saved.local_flags & mode_bits
+        );
+
+        terminal.write_all(b"bg\n").unwrap();
+        read_until(&mut terminal, "PTY_DRIVER> ");
+        assert_eq!(
+            tcgetattr(&terminal).unwrap().local_flags & mode_bits,
+            saved.local_flags & mode_bits
+        );
+
+        terminal.write_all(b"fg\n").unwrap();
+        read_until(&mut terminal, "PTY_CHILD_RESUMED:pause");
+    }
+
+    #[test]
+    fn foreground_job_returns_terminal_to_shell() {
+        check_foreground_job(true);
+    }
+
+    #[test]
+    fn waiting_wrapper_resumes_child_without_suspending_the_shell_job() {
+        check_foreground_job(false);
     }
 
     #[test]
