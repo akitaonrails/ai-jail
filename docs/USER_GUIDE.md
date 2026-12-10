@@ -281,6 +281,10 @@ The environment editor is a searchable multi-select list of names. Values are
 never loaded for rendering, displayed, logged, or written to the project
 profile.
 
+The launch review marks a host-supplied token such as `GH_TOKEN` as OPEN.
+A token injected by `ai-jail forge` is shown as repository-bound only when
+ai-jail verifies its repository scope. The review hides both token values.
+
 ```text
 Environment variables
 Names only; values are hidden and never saved.

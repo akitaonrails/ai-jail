@@ -175,6 +175,9 @@ The interface is dense, restrained, and optimized for careful review.
 - Every newly approved host variable shows complete disclosure followed by
   the shared confirmation dialog, because authority cannot be verified from
   its name. Cancel is focused by default. Apply/Back actions are explicit.
+- The launch review uses the actual forge runtime to distinguish verified
+  repository credentials from OPEN host tokens. A name such as `GH_TOKEN`
+  does not establish scope.
 
 ## Selected-key SSH editor
 

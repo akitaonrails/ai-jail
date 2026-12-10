@@ -2334,13 +2334,14 @@ fn run(
     {
         eprintln!(
             "{}",
-            onboarding::render_effective_access_with_profile(
+            onboarding::render_effective_access_with_forge(
                 config,
                 &invocation_cwd,
                 &harness,
                 saved,
                 &approved_env_names,
                 cli.profile.as_deref(),
+                launch_runner.forge.as_ref(),
             )?
         );
     }

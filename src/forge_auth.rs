@@ -285,6 +285,34 @@ impl Drop for TokenGuard {
 }
 
 impl Runtime {
+    /// A synthetic launch runtime so other modules' tests can exercise the
+    /// real `apply` injection. `scoped` selects a verified GitHub App
+    /// binding; otherwise an unverified (OPEN) GitLab project binding.
+    #[cfg(test)]
+    pub(crate) fn synthetic(scoped: bool, token: &str) -> Self {
+        let provider = if scoped {
+            Provider::GithubApp
+        } else {
+            Provider::GitlabProject
+        };
+        Self {
+            binding: Binding {
+                schema_version: SCHEMA_VERSION,
+                provider,
+                origin: Origin::parse("https://forge.example").unwrap(),
+                repository_id: 42,
+                repository: "owner/repo".into(),
+                credential_id: "0123456789abcdef01234567".into(),
+                allow_private: false,
+                scope_verified: scoped,
+                scopes: vec!["repository:write".into()],
+                expires_at: provider.persistent().then(|| "2099-01-01".into()),
+                open_approved: !scoped,
+            },
+            token: TokenGuard::persistent(Zeroizing::new(token.into())),
+        }
+    }
+
     pub(crate) fn apply(&self, config: &mut Config) {
         if config.lockdown_enabled() {
             return;
@@ -357,8 +385,12 @@ impl Runtime {
         binding_summary(&self.binding)
     }
 
+    pub(crate) fn is_open(&self) -> bool {
+        !self.binding.scope_verified
+    }
+
     pub(crate) fn summary_line(&self) -> String {
-        if self.binding.scope_verified {
+        if !self.is_open() {
             format!("- [WARN] ALLOWED: {}", self.summary())
         } else {
             format!("- [ERROR] OPEN: {}", self.summary())
