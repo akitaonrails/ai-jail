@@ -3986,8 +3986,7 @@ mod tests {
         assert!(effective.network_enabled());
         assert!(
             effective.allow_hosts.is_empty(),
-            "redundant harness API hosts should not conflict with --network: {:?}",
-            effective.allow_hosts
+            "redundant harness API hosts should not conflict with --network"
         );
         validate_network_flags(&effective).unwrap();
 
@@ -4097,7 +4096,10 @@ mod tests {
         )
         .unwrap();
         let error = validate_network_flags(&effective).unwrap_err();
-        assert!(error.contains("mutually exclusive"), "{error}");
+        assert!(
+            error.contains("mutually exclusive"),
+            "unrestricted network should conflict with an explicit filtered host"
+        );
         assert_eq!(effective.allow_hosts, vec!["example.com"]);
 
         with_custom_host.allow_hosts = vec!["api.anthropic.com".into()];
