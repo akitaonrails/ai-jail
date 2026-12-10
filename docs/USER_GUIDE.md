@@ -217,6 +217,17 @@ choice uses the same dialog everywhere:
 The list then changes from green `✓ CLOSED` to red `! OPEN`. Color reinforces
 the meaning; the symbol and text remain authoritative in monochrome terminals.
 
+## One-run network override
+
+`ai-jail --network claude` requests unrestricted network for one run.
+Project restrictions still apply, and the saved profile stays unchanged.
+When the CLI, global config, or a named profile enables unrestricted network,
+ai-jail skips the saved model API hosts for the current harness. Explicit
+hosts from the CLI or global config still conflict, even if they match a
+model API hostname. Unrestricted network also conflicts with saved custom
+hosts, private-host grants, proxy-only secrets, and forwarded or published
+ports.
+
 ## Directory browser
 
 Choose `r` for read-only access or `w` for read/write access. The browser

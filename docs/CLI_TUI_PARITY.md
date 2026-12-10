@@ -17,7 +17,9 @@ or integration rather than saved sandbox authority.
 - Dependency tooling: `--toolchains`, `--no-toolchains`
 - GitHub authority: `--github`, `--no-github`
 - Host container engine: `--docker`, `--no-docker`
-- Network posture: `--network`, `--no-network`
+- Network posture: `--network`, `--no-network`. A one-run unrestricted
+  override leaves the saved model API selection intact. The effective-access
+  review shows the unrestricted launch as OPEN.
 - macOS broad loopback: `--allow-loopback-connect`,
   `--no-allow-loopback-connect`
 - Environment names: `--env`
