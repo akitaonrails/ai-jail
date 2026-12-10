@@ -175,6 +175,11 @@ The broad compatibility choices remain clearly OPEN:
 - On macOS, all-host-loopback access reaches every service and port on host
   loopback. Prefer `--forward-port PORT` when the port is known.
 
+For repository-scoped GitHub App access, `ai-jail forge setup` offers separate
+read-only permissions for check results and for workflow runs, logs, and
+artifacts. Both choices default to No. The effective-access review lists the
+saved scopes. See the [forge setup guide](FORGE_AUTH.md#github-app-one-time-account-setup).
+
 Opening a detail page never enables a capability. Disabling an existing choice
 updates the checkbox immediately. `Esc` returns one level; `q` cancels setup
 when focus is not inside a text field.
@@ -216,6 +221,18 @@ choice uses the same dialog everywhere:
 
 The list then changes from green `✓ CLOSED` to red `! OPEN`. Color reinforces
 the meaning; the symbol and text remain authoritative in monochrome terminals.
+
+## One-run network override
+
+`ai-jail --network claude` requests unrestricted network for one run.
+Project restrictions still apply, and the saved profile stays unchanged.
+When the CLI, global config, or a named profile enables unrestricted network,
+ai-jail skips the saved model API hosts for the current harness. Explicit
+hosts from the CLI or global config still conflict, even if they match a
+model API hostname. Unrestricted network also conflicts with saved custom
+hosts, private-host grants, proxy-only secrets, and forwarded or published
+ports. Use `--no-network` to close unrestricted access while keeping any
+filtered hosts allowed by the project policy.
 
 ## Directory browser
 
@@ -280,6 +297,10 @@ launch.
 The environment editor is a searchable multi-select list of names. Values are
 never loaded for rendering, displayed, logged, or written to the project
 profile.
+
+The launch review marks a host-supplied token such as `GH_TOKEN` as OPEN.
+A token injected by `ai-jail forge` is shown as repository-bound only when
+ai-jail verifies its repository scope. The review hides both token values.
 
 ```text
 Environment variables
@@ -457,6 +478,18 @@ draft open. `Discard & quit` is the only choice that intentionally throws the
 draft away. `Save changes` persists the profile directly and does not launch a
 jail. While editing a nested picker, `Esc` first closes input or returns to the
 access overview; it does not mistake ordinary navigation for an exit request.
+
+## Suspending an interactive command
+
+When the command stops itself and ai-jail leads a foreground shell job, the
+PTY proxy returns the terminal to the shell. Run `fg` to resume the command.
+A background resume waits for the shell to return the terminal.
+
+If a waiting wrapper leads the shell job, ai-jail resumes the command so it
+can keep taking input. To use `fg` through a wrapper, have it launch ai-jail
+with `exec`. The proxy can see a stop only from its direct child. On Linux,
+that child is Bubblewrap, so an application stop inside Bubblewrap may not
+reach the proxy. Redirected stdin keeps its pipe or file.
 
 ## Plain-terminal and noninteractive behavior
 

@@ -173,6 +173,15 @@ fn host_has_display() -> bool {
         .any(|var| std::env::var_os(var).is_some_and(|v| !v.is_empty()))
 }
 
+fn validate_secret_egress(config: &config::Config) -> Result<(), String> {
+    if !config.secret_hosts.is_empty()
+        && config.network_mode() != config::NetworkMode::Filtered
+    {
+        return Err("--secret requires filtered egress (--allow-host); CONNECT tunnels stay opaque".into());
+    }
+    Ok(())
+}
+
 /// Phantom credentials (issue #135): validate every `secret_hosts`
 /// binding and rewrite the bound `env_pass` entries to placeholders,
 /// moving the real values into supervisor-side `SecretBinding`s for the
@@ -189,12 +198,7 @@ fn host_has_display() -> bool {
 fn prepare_secrets(
     config: &mut config::Config,
 ) -> Result<Vec<secret::SecretBinding>, String> {
-    if config.secret_hosts.is_empty() {
-        return Ok(Vec::new());
-    }
-    if config.network_mode() != config::NetworkMode::Filtered {
-        return Err("--secret requires filtered egress (--allow-host); CONNECT tunnels stay opaque".into());
-    }
+    validate_secret_egress(config)?;
     let bindings_spec: Vec<(String, String)> =
         config.secret_hosts.clone().into_iter().collect();
     let mut bindings = Vec::new();
@@ -325,8 +329,12 @@ fn validate_network_flags(config: &config::Config) -> Result<(), String> {
     }
     proxy::validate_allowlist(config.allow_hosts())?;
     proxy::validate_allowlist(config.allow_private_hosts())?;
-    if config.network_enabled() && config.has_filtered_hosts() {
-        return Err("--network and --allow-host/--allow-private-host are mutually exclusive: filtered egress and unrestricted network cannot be combined".into());
+    if config.network_enabled() {
+        if config.has_filtered_hosts() {
+            return Err("--network and --allow-host/--allow-private-host are mutually exclusive: filtered egress and unrestricted network cannot be combined".into());
+        }
+        // Automatic hosts cannot make unrestricted network filtered.
+        validate_secret_egress(config)?;
     }
     if config.browser_profile().is_some() && config.has_filtered_hosts() {
         return Err("--browser and --allow-host/--allow-private-host cannot be combined: browsers need real DNS and many domains".into());
@@ -875,14 +883,84 @@ pub(crate) fn finalize_launch_config_with_ssh(
     })
 }
 
+/// When an external trusted layer (global config, named profile, or CLI)
+/// enables unrestricted `--network` for this launch, the harness's own
+/// canonical model API hosts saved by onboarding (`Filtered model API access`)
+/// are redundant because unrestricted network already reaches them.
+///
+/// Only the launch harnesses' canonical `api_hosts` are stripped from the
+/// project-grants layer — never custom `allow_hosts`, `allow_private_hosts`,
+/// `secret_hosts`, `forward_ports`, `publish_ports`, global `allow_hosts`, or
+/// CLI `--allow-host`. Every genuine contradiction still fails closed in
+/// `validate_network_flags`.
+fn strip_redundant_onboarding_api_hosts(
+    grants: &mut config::Config,
+    global: &config::Config,
+    cli: &cli::CliArgs,
+    constraints: &config::Config,
+    project: &std::path::Path,
+    trusted_constraints: bool,
+) {
+    if grants.allow_hosts.is_empty() || grants.network_enabled() {
+        return;
+    }
+    // The saved layer may explicitly turn off unrestricted access while
+    // keeping its filtered hosts. Follow the same network precedence as
+    // the launch so those hosts are retained when that choice wins.
+    let mut inherited = global.clone();
+    inherited.network = grants.network.or(inherited.network);
+    let baseline = config::merge(cli, inherited);
+    let external = if trusted_constraints {
+        config::merge_trusted_project(baseline, constraints.clone())
+    } else {
+        config::merge_with_global_report(baseline, constraints.clone(), project)
+            .0
+    };
+    if !external.network_enabled() {
+        return;
+    }
+    let effective_command: &[String] = if !cli.command.is_empty() {
+        &cli.command
+    } else if !constraints.command.is_empty() {
+        &constraints.command
+    } else if !grants.command.is_empty() {
+        &grants.command
+    } else {
+        &global.command
+    };
+    let effective_harnesses: &[String] = if !cli.harnesses.is_empty() {
+        &cli.harnesses
+    } else {
+        &grants.runtime_harnesses
+    };
+    let api_hosts = command::default_egress_hosts_for(
+        effective_harnesses,
+        effective_command,
+    );
+    if api_hosts.is_empty() {
+        return;
+    }
+    grants
+        .allow_hosts
+        .retain(|host| !api_hosts.contains(&host.as_str()));
+}
+
 fn build_onboarding_effective(
     global: config::Config,
-    proposed: config::Config,
+    mut proposed: config::Config,
     cli: &cli::CliArgs,
     constraints: config::Config,
     project: &std::path::Path,
     trusted_constraints: bool,
 ) -> Result<config::Config, String> {
+    strip_redundant_onboarding_api_hosts(
+        &mut proposed,
+        &global,
+        cli,
+        &constraints,
+        project,
+        trusted_constraints,
+    );
     let trusted = config::merge_trusted_project(global, proposed);
     let baseline = config::merge(cli, trusted);
     let mut effective = if trusted_constraints {
@@ -1597,7 +1675,6 @@ fn run(
     let global = global_selection.config;
     let onboarding_complete = stored_project.onboarding_complete;
     let global_for_onboarding = global.clone();
-    let trusted = config::merge_trusted_project(global, stored_project.grants);
     let project_config = if using_external_project {
         stored_project.constraints
     } else {
@@ -1605,9 +1682,19 @@ fn run(
     };
     let legacy_project_trusted = !using_external_project
         && config::project_config_is_trusted(
-            &trusted.trust_project_config,
+            &global.trust_project_config,
             &invocation_cwd,
         );
+    let mut initial_grants = stored_project.grants;
+    strip_redundant_onboarding_api_hosts(
+        &mut initial_grants,
+        &global,
+        &cli,
+        &project_config,
+        &invocation_cwd,
+        legacy_project_trusted,
+    );
+    let trusted = config::merge_trusted_project(global, initial_grants);
     let provenance = policy_provenance(
         using_external_project,
         external_has_grants,
@@ -1631,7 +1718,15 @@ fn run(
             &invocation_cwd,
         )
     };
-    let mut profile_layers = grants_without_profile.map(|grants| {
+    let mut profile_layers = grants_without_profile.map(|mut grants| {
+        strip_redundant_onboarding_api_hosts(
+            &mut grants,
+            &global_without_profile,
+            &cli,
+            &project_config,
+            &invocation_cwd,
+            legacy_project_trusted,
+        );
         let baseline = config::merge(
             &cli,
             config::merge_trusted_project(
@@ -2334,13 +2429,14 @@ fn run(
     {
         eprintln!(
             "{}",
-            onboarding::render_effective_access_with_profile(
+            onboarding::render_effective_access_with_forge(
                 config,
                 &invocation_cwd,
                 &harness,
                 saved,
                 &approved_env_names,
                 cli.profile.as_deref(),
+                launch_runner.forge.as_ref(),
             )?
         );
     }
@@ -3861,6 +3957,239 @@ mod tests {
         .unwrap();
         assert!(!rendered.contains("super-secret-value"));
         assert!(rendered.contains("TEST_TOKEN"));
+    }
+
+    #[test]
+    fn cli_and_global_network_drop_redundant_onboarding_model_api_hosts() {
+        let proposed = Selection {
+            api_access: true,
+            agent_state: true,
+            ..Selection::default()
+        }
+        .grants("antigravity");
+        assert!(!proposed.allow_hosts.is_empty());
+
+        let cli_network = CliArgs {
+            network: Some(true),
+            command: vec!["ai-memory".into(), "run".into(), "agy".into()],
+            ..CliArgs::default()
+        };
+        let effective = build_onboarding_effective(
+            Config::default(),
+            proposed.clone(),
+            &cli_network,
+            Config::default(),
+            Path::new("/project"),
+            false,
+        )
+        .unwrap();
+        assert!(effective.network_enabled());
+        assert!(
+            effective.allow_hosts.is_empty(),
+            "redundant harness API hosts should not conflict with --network"
+        );
+        validate_network_flags(&effective).unwrap();
+
+        let global_network = Config {
+            network: Some(true),
+            ..Config::default()
+        };
+        let cli_plain = CliArgs {
+            command: vec!["agy".into()],
+            ..CliArgs::default()
+        };
+        let effective_from_global = build_onboarding_effective(
+            global_network,
+            proposed,
+            &cli_plain,
+            Config::default(),
+            Path::new("/project"),
+            false,
+        )
+        .unwrap();
+        assert!(effective_from_global.network_enabled());
+        assert!(effective_from_global.allow_hosts.is_empty());
+        validate_network_flags(&effective_from_global).unwrap();
+
+        let noninteractive = build_noninteractive_onboarding_effective(
+            &Config::default(),
+            "antigravity",
+            &cli_network,
+            Config::default(),
+            Path::new("/project"),
+        )
+        .unwrap();
+        assert!(noninteractive.network_enabled());
+        assert!(noninteractive.allow_hosts.is_empty());
+        validate_network_flags(&noninteractive).unwrap();
+    }
+
+    #[test]
+    fn saved_filtered_posture_overrides_global_unrestricted_network() {
+        let mut grants = Selection {
+            api_access: true,
+            ..Selection::default()
+        }
+        .grants("claude");
+        grants.network = Some(false);
+        let mut cli = CliArgs {
+            command: vec!["claude".into()],
+            ..CliArgs::default()
+        };
+        let global = Config {
+            network: Some(true),
+            ..Config::default()
+        };
+        let project = Path::new("/project");
+
+        let saved = build_onboarding_effective(
+            global.clone(),
+            grants.clone(),
+            &cli,
+            Config::default(),
+            project,
+            false,
+        )
+        .unwrap();
+        assert_eq!(saved.network_mode(), crate::config::NetworkMode::Filtered);
+        assert_eq!(saved.allow_hosts, ["api.anthropic.com"]);
+
+        cli.network = Some(true);
+        let override_for_launch = build_onboarding_effective(
+            global,
+            grants,
+            &cli,
+            Config::default(),
+            project,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            override_for_launch.network_mode(),
+            crate::config::NetworkMode::Full
+        );
+        validate_network_flags(&override_for_launch).unwrap();
+    }
+
+    #[test]
+    fn cli_network_still_refuses_explicit_filtered_hosts_and_honors_constraints()
+     {
+        let cli_network = CliArgs {
+            network: Some(true),
+            command: vec!["claude".into()],
+            ..CliArgs::default()
+        };
+
+        let mut with_custom_host = Selection {
+            api_access: true,
+            requested_hosts: vec!["example.com".into()],
+            ..Selection::default()
+        }
+        .grants("claude");
+        let effective = build_onboarding_effective(
+            Config::default(),
+            with_custom_host.clone(),
+            &cli_network,
+            Config::default(),
+            Path::new("/project"),
+            false,
+        )
+        .unwrap();
+        let error = validate_network_flags(&effective).unwrap_err();
+        assert!(
+            error.contains("mutually exclusive"),
+            "unrestricted network should conflict with an explicit filtered host"
+        );
+        assert_eq!(effective.allow_hosts, vec!["example.com"]);
+
+        with_custom_host.allow_hosts = vec!["api.anthropic.com".into()];
+        with_custom_host.allow_private_hosts = vec!["10.0.0.5".into()];
+        let effective_private = build_onboarding_effective(
+            Config::default(),
+            with_custom_host,
+            &cli_network,
+            Config::default(),
+            Path::new("/project"),
+            false,
+        )
+        .unwrap();
+        assert!(
+            validate_network_flags(&effective_private)
+                .unwrap_err()
+                .contains("mutually exclusive")
+        );
+
+        let cli_both = CliArgs {
+            network: Some(true),
+            allow_hosts: vec!["api.anthropic.com".into()],
+            command: vec!["claude".into()],
+            ..CliArgs::default()
+        };
+        let effective_cli_both = build_onboarding_effective(
+            Config::default(),
+            Selection {
+                api_access: true,
+                ..Selection::default()
+            }
+            .grants("claude"),
+            &cli_both,
+            Config::default(),
+            Path::new("/project"),
+            false,
+        )
+        .unwrap();
+        assert!(
+            validate_network_flags(&effective_cli_both)
+                .unwrap_err()
+                .contains("mutually exclusive")
+        );
+
+        let global_filtered = Config {
+            allow_hosts: vec!["api.anthropic.com".into()],
+            ..Config::default()
+        };
+        let effective_global_filtered = build_onboarding_effective(
+            global_filtered,
+            Selection {
+                api_access: true,
+                ..Selection::default()
+            }
+            .grants("claude"),
+            &cli_network,
+            Config::default(),
+            Path::new("/project"),
+            false,
+        )
+        .unwrap();
+        assert!(
+            validate_network_flags(&effective_global_filtered)
+                .unwrap_err()
+                .contains("mutually exclusive")
+        );
+
+        let offline_constraint = Config {
+            network: Some(false),
+            ..Config::default()
+        };
+        let effective_constrained = build_onboarding_effective(
+            Config::default(),
+            Selection {
+                api_access: true,
+                ..Selection::default()
+            }
+            .grants("claude"),
+            &cli_network,
+            offline_constraint,
+            Path::new("/project"),
+            false,
+        )
+        .unwrap();
+        assert!(!effective_constrained.network_enabled());
+        assert_eq!(
+            effective_constrained.allow_hosts,
+            vec!["api.anthropic.com"]
+        );
+        validate_network_flags(&effective_constrained).unwrap();
     }
 
     #[test]

@@ -110,13 +110,19 @@ The interface is dense, restrained, and optimized for careful review.
 - ALLOWED capability rows toggle immediately with `Space` or `Enter`; there is
   no redundant confirmation. Disabled broad rows say `CLOSED`; enabled broad
   rows say `OPEN`. Opening authority uses the shared confirmation dialog.
+- GitHub App permissions use `ai-jail forge setup` because setup verifies
+  the repository identity and stores the App key outside the checkout.
+  Checks and Actions are separate read-only choices there. Effective-access
+  review reports the saved forge scopes without loading the key for review.
 - Docker/Podman daemon control is a first-page OPEN capability and is closed by
   every preset. The row and detail state that daemon control can mount host
   paths and bypass filesystem isolation.
 - The network row names only unrestricted access. Its detail distinguishes the
   three effective states: offline, selected hosts through filtered egress, and
   unrestricted. A closed unrestricted row must never imply that selected-host
-  access is also closed.
+  access is also closed. If the CLI, global config, or a named profile opens
+  unrestricted network for a launch, the effective-access review shows OPEN.
+  Saved model API hosts remain in the project policy for later launches.
 - Less common human-facing grants live in one `Additional capabilities`
   screen. It shows only platform-relevant entries, never changes a preset, and
   uses the same immediate ALLOWED toggles and explicit OPEN dialogs as the main
@@ -175,6 +181,9 @@ The interface is dense, restrained, and optimized for careful review.
 - Every newly approved host variable shows complete disclosure followed by
   the shared confirmation dialog, because authority cannot be verified from
   its name. Cancel is focused by default. Apply/Back actions are explicit.
+- The launch review uses the actual forge runtime to distinguish verified
+  repository credentials from OPEN host tokens. A name such as `GH_TOKEN`
+  does not establish scope.
 
 ## Selected-key SSH editor
 

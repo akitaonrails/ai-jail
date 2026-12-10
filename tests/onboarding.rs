@@ -1081,3 +1081,130 @@ fn forge_scoped_binding_saves_without_a_final_review() {
     assert!(xdg.join("ai-jail/projects").is_dir());
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn saved_developer_baseline_allows_one_off_cli_network_override() {
+    let (root, xdg, transcript) = scripted_pty_steps(
+        "pty-cli-network-override",
+        &SAVE_RECOMMENDED,
+        &[],
+        "xterm",
+        0,
+    );
+    assert!(transcript.contains("Configuration saved"), "{transcript}");
+    let project = root.join("project");
+    let home = root.join("home");
+
+    let policy_path = fs::read_dir(xdg.join("ai-jail/projects"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let saved_policy = fs::read_to_string(&policy_path).unwrap();
+    assert!(saved_policy.contains("api.anthropic.com"));
+    assert!(!saved_policy.contains("network = true"));
+
+    let global_policy = xdg.join("ai-jail/config.toml");
+    fs::write(
+        &global_policy,
+        "[profiles.remote]\nprofile_version = 1\nnetwork = true\n",
+    )
+    .unwrap();
+    fs::set_permissions(&global_policy, fs::Permissions::from_mode(0o600))
+        .unwrap();
+
+    for (flags, via_profile) in [
+        (&["--network"][..], false),
+        (&["--profile", "remote"][..], true),
+    ] {
+        let status_out = Command::new(common::ai_jail())
+            .args(flags)
+            .args(["status", "--json", "--", "claude"])
+            .current_dir(&project)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &xdg)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let status_stderr = String::from_utf8_lossy(&status_out.stderr);
+        assert!(status_out.status.success(), "{status_stderr}");
+        let value: serde_json::Value =
+            serde_json::from_slice(&status_out.stdout).unwrap();
+        assert!(
+            value["grants"]["open"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item == "unrestricted_network"),
+            "{value}"
+        );
+        assert_eq!(
+            status_stderr.contains("profile=remote widens=network"),
+            via_profile,
+            "{status_stderr}"
+        );
+
+        let dry_run = Command::new(common::ai_jail())
+            .args(flags)
+            .args(["--dry-run", "--", "claude"])
+            .current_dir(&project)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &xdg)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            dry_run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&dry_run.stderr)
+        );
+    }
+
+    // Explicit CLI --allow-host combined with --network still fails closed.
+    let explicit_conflict = Command::new(common::ai_jail())
+        .args([
+            "--network",
+            "--allow-host",
+            "api.anthropic.com",
+            "--dry-run",
+            "--",
+            "claude",
+        ])
+        .current_dir(&project)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!explicit_conflict.status.success());
+    assert!(
+        String::from_utf8_lossy(&explicit_conflict.stderr)
+            .contains("mutually exclusive")
+    );
+
+    let proxy_secret_conflict = Command::new(common::ai_jail())
+        .args([
+            "--network",
+            "--secret",
+            "AI_JAIL_281_FIXTURE=api.anthropic.com",
+            "status",
+            "--json",
+            "--",
+            "claude",
+        ])
+        .current_dir(&project)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!proxy_secret_conflict.status.success());
+    assert!(
+        String::from_utf8_lossy(&proxy_secret_conflict.stderr)
+            .contains("--secret requires filtered egress")
+    );
+
+    assert_eq!(fs::read_to_string(policy_path).unwrap(), saved_policy);
+    let _ = fs::remove_dir_all(root);
+}
