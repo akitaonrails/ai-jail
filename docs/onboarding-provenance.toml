@@ -171,6 +171,19 @@ verified_by = [
 guide_sections = ["Saving and leaving"]
 
 [[claim]]
+message_ids = []
+policy = "onboarding.forge_scope_disclosure"
+enforced_by = [
+  "src/onboarding.rs::prepare_profile",
+  "src/forge_auth.rs::authority_preview",
+]
+verified_by = [
+  "forge_auth::tests::authority_preview_reads_metadata_without_a_credential",
+  "forge_auth::tests::verified_authority_preview_is_allowed",
+]
+guide_sections = ["Capability review"]
+
+[[claim]]
 message_ids = ["AJ-PATH-001", "AJ-PATH-002", "AJ-PATH-003", "AJ-PATH-004"]
 policy = "onboarding.directory_identity_and_credential_boundaries"
 enforced_by = [

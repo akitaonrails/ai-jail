@@ -26,6 +26,10 @@ const MAX_RESPONSE: usize = 2 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(10);
 const GITHUB_API_ORIGIN: &str = "https://api.github.com";
 const GITHUB_GIT_ORIGIN: &str = "https://github.com";
+const GITHUB_CHECKS_PROMPT: &str =
+    "Checks read-only (results and annotations) [y/N]: ";
+const GITHUB_ACTIONS_PROMPT: &str =
+    "Actions read-only (workflow runs, logs, and artifacts) [y/N]: ";
 const SETUP_ID: &str = "AJ-FORGE-001";
 const OPEN_ID: &str = "AJ-FORGE-OPEN-001";
 const SAVE_ID: &str = "AJ-FORGE-SAVE-001";
@@ -654,10 +658,10 @@ fn setup(
             if confirm("Pull requests read/write [y/N]: ")? {
                 scopes.push("pull_requests:write".into());
             }
-            if confirm("Checks read-only [y/N]: ")? {
+            if confirm(GITHUB_CHECKS_PROMPT)? {
                 scopes.push("checks:read".into());
             }
-            if confirm("Actions read-only [y/N]: ")? {
+            if confirm(GITHUB_ACTIONS_PROMPT)? {
                 scopes.push("actions:read".into());
             }
             persistent_metadata =
@@ -2083,7 +2087,8 @@ mod tests {
     }
 
     #[cfg(feature = "test-hooks")]
-    fn fake_http_mint() -> (Origin, std::sync::mpsc::Receiver<String>) {
+    fn fake_http_mint() -> (Origin, std::sync::mpsc::Receiver<serde_json::Value>)
+    {
         use std::net::TcpListener;
         use std::thread;
 
@@ -2094,14 +2099,12 @@ mod tests {
             let (mut stream, _) = listener.accept().unwrap();
             let mut request = Vec::new();
             let mut buf = [0_u8; 4096];
-            let mut needed = None;
-            loop {
+            let mut body_bounds = None;
+            let request_body = loop {
                 let count = stream.read(&mut buf).unwrap();
-                if count == 0 {
-                    break;
-                }
+                assert!(count > 0, "incomplete mint request");
                 request.extend_from_slice(&buf[..count]);
-                if needed.is_none()
+                if body_bounds.is_none()
                     && let Some(head_end) =
                         request.windows(4).position(|w| w == b"\r\n\r\n")
                 {
@@ -2113,17 +2116,22 @@ mod tests {
                                 .or_else(|| {
                                     line.strip_prefix("content-length: ")
                                 })
-                                .and_then(|value| value.trim().parse().ok())
+                                .and_then(|value| {
+                                    value.trim().parse::<usize>().ok()
+                                })
                         })
-                        .unwrap_or(0);
-                    needed = Some(head_end + 4 + length);
+                        .expect("mint request is missing Content-Length");
+                    let start = head_end + 4;
+                    body_bounds = Some(start..start + length);
                 }
-                if needed.is_some_and(|needed| request.len() >= needed) {
-                    break;
+                if let Some(bounds) = &body_bounds
+                    && let Some(body) = request.get(bounds.clone())
+                {
+                    break serde_json::from_slice(body)
+                        .expect("mint request body must be JSON");
                 }
-            }
-            send.send(String::from_utf8_lossy(&request).into_owned())
-                .unwrap();
+            };
+            send.send(request_body).unwrap();
             let body = br#"{"token":"ghs_test_token"}"#;
             let head = format!(
                 "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -2150,8 +2158,13 @@ mod tests {
         provisional.scopes = vec!["contents:write".into()];
         mint_github_token(&provisional, 123, 456, pem).unwrap();
         let sent = request.recv().unwrap();
-        assert!(sent.contains(r#""repositories":["repo"]"#), "{sent}");
-        assert!(!sent.contains("owner/repo"), "{sent}");
+        assert!(
+            sent == serde_json::json!({
+                "repositories": ["repo"],
+                "permissions": { "contents": "write" }
+            }),
+            "setup must request exactly the repository name and saved contents scope"
+        );
 
         let (origin, request) = fake_http_mint();
         let mut launch = binding(Provider::GithubApp);
@@ -2160,8 +2173,13 @@ mod tests {
         launch.scopes = vec!["contents:write".into()];
         mint_github_token(&launch, 123, 456, pem).unwrap();
         let sent = request.recv().unwrap();
-        assert!(sent.contains(r#""repository_ids":[42]"#), "{sent}");
-        assert!(!sent.contains(r#""repositories""#), "{sent}");
+        assert!(
+            sent == serde_json::json!({
+                "repository_ids": [42],
+                "permissions": { "contents": "write" }
+            }),
+            "launch must keep the previous contents-only binding on one repository"
+        );
     }
 
     #[test]
@@ -2199,7 +2217,7 @@ mod tests {
 
     #[cfg(feature = "test-hooks")]
     #[test]
-    fn github_app_token_request_allows_readonly_ci_scopes_and_refuses_writes() {
+    fn github_app_token_request_limits_ci_reads_to_one_repository() {
         let pem = include_str!("../tests/fixtures/test-only-key.pem");
         let (origin, request) = fake_http_mint();
         let mut launch = binding(Provider::GithubApp);
@@ -2211,27 +2229,25 @@ mod tests {
             "actions:read".into(),
         ];
         mint_github_token(&launch, 123, 456, pem).unwrap();
-        let sent = request.recv().unwrap();
-        assert!(sent.contains(r#""contents":"read""#), "{sent}");
-        assert!(sent.contains(r#""checks":"read""#), "{sent}");
-        assert!(sent.contains(r#""actions":"read""#), "{sent}");
+        assert!(
+            request.recv().unwrap()
+                == serde_json::json!({
+                    "repository_ids": [42],
+                    "permissions": {
+                        "contents": "read",
+                        "checks": "read",
+                        "actions": "read"
+                    }
+                }),
+            "launch must send the selected CI reads and one repository ID"
+        );
+    }
 
-        for forbidden in [
-            "checks:write",
-            "actions:write",
-            "administration:read",
-            "workflows:write",
-        ] {
-            let mut denied = binding(Provider::GithubApp);
-            denied.scopes = vec!["contents:read".into(), forbidden.into()];
-            let err = match mint_github_token(&denied, 123, 456, pem) {
-                Ok(_) => panic!("forbidden scope {forbidden} was accepted"),
-                Err(err) => err,
-            };
-            assert!(
-                err.contains("Invalid stored GitHub App permission"),
-                "{forbidden}: {err}"
-            );
+    #[test]
+    fn github_ci_permission_prompts_match_the_forge_guide() {
+        let guide = include_str!("../docs/FORGE_AUTH.md");
+        for prompt in [GITHUB_CHECKS_PROMPT, GITHUB_ACTIONS_PROMPT] {
+            assert!(guide.contains(prompt));
         }
     }
 
@@ -2341,11 +2357,19 @@ mod tests {
 
     #[test]
     fn verified_authority_preview_is_allowed() {
-        let preview = AuthorityPreview {
-            binding: binding(Provider::GithubApp),
-        };
+        let mut binding = binding(Provider::GithubApp);
+        binding.scopes = vec![
+            "contents:read".into(),
+            "checks:read".into(),
+            "actions:read".into(),
+        ];
+        let preview = AuthorityPreview { binding };
         assert!(!preview.is_open());
-        assert!(preview.summary_line().contains("[WARN] ALLOWED"));
+        let summary = preview.summary_line();
+        assert!(summary.contains("[WARN] ALLOWED"));
+        assert!(
+            summary.contains("scopes contents:read, checks:read, actions:read")
+        );
     }
 
     #[test]

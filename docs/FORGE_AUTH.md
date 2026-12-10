@@ -51,11 +51,10 @@ create one with broader account authority. In GitHub, open **Settings → Develo
 settings → GitHub Apps → New GitHub App**:
 
 1. Give the App no webhook and no callback URL. It does not use browser OAuth.
-2. Select only the repository permissions needed. The setup prompts separately
-   select Contents read or write, Issues write, Pull requests write, and
-   read-only Checks and Actions (for inspecting CI status and workflow logs).
-   The App must allow the selected permissions, but does not need the
-   unselected ones.
+2. Select the repository permissions the jail needs. Setup offers Contents
+   read or write, Issues write, Pull requests write, and separate read-only
+   choices for Checks and Actions. The App must allow the permissions you
+   select during setup.
 3. Set installation access to **Only on this account**, create the App, install
    it for **Only select repositories**, and select this repository.
 4. Generate a private key and protect the downloaded PEM with mode `0600`.
@@ -77,8 +76,8 @@ Select only the GitHub permissions this jail needs.
 Repository contents: read-only [1] or read/write [2]: 2
 Issues read/write [y/N]: n
 Pull requests read/write [y/N]: y
-Checks read-only [y/N]: y
-Actions read-only [y/N]: n
+Checks read-only (results and annotations) [y/N]: y
+Actions read-only (workflow runs, logs, and artifacts) [y/N]: n
 ✓ AJ-FORGE-SAVE-001 Forge access saved outside the checkout
   /home/me/.config/ai-jail/forges/<project-id>.toml
   Repository ID: 123456789
@@ -89,6 +88,16 @@ On launch, ai-jail signs a short-lived App JWT on the host, requests a
 one-repository installation token from the fixed `api.github.com` endpoint,
 checks the numeric ID, and gives only the installation token to the jail. Git
 credentials are independently restricted to `https://github.com/owner/repo`.
+
+Checks lets the jail read check results and annotations. Actions lets it read
+workflow runs and download logs and artifacts, which can contain sensitive
+data. Both choices default to No. To add either permission to an existing
+binding, grant it to the App in GitHub, approve any installation update GitHub
+requests, and run `ai-jail forge setup` again. Use `ai-jail forge status` to
+confirm the saved scopes. These permissions leave the jail's network rules
+in place. With filtered networking, a download served from a different
+hostname also needs that destination allowed. See the
+[GitHub App token documentation](https://docs.github.com/en/rest/apps/apps#create-an-installation-access-token-for-an-app).
 
 ## GitLab project access token
 
