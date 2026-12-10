@@ -1095,43 +1095,71 @@ fn saved_developer_baseline_allows_one_off_cli_network_override() {
     let project = root.join("project");
     let home = root.join("home");
 
-    let status_out = Command::new(common::ai_jail())
-        .args(["--network", "status", "--json", "--", "claude"])
-        .current_dir(&project)
-        .env("HOME", &home)
-        .env("XDG_CONFIG_HOME", &xdg)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    assert!(
-        status_out.status.success(),
-        "status --json with --network failed: {}",
-        String::from_utf8_lossy(&status_out.stderr)
-    );
-    let value: serde_json::Value =
-        serde_json::from_slice(&status_out.stdout).unwrap();
-    assert!(
-        value["grants"]["open"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|item| item == "unrestricted_network"),
-        "{value}"
-    );
+    let policy_path = fs::read_dir(xdg.join("ai-jail/projects"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let saved_policy = fs::read_to_string(&policy_path).unwrap();
+    assert!(saved_policy.contains("api.anthropic.com"));
+    assert!(!saved_policy.contains("network = true"));
 
-    let dry_run = Command::new(common::ai_jail())
-        .args(["--network", "--dry-run", "--", "claude"])
-        .current_dir(&project)
-        .env("HOME", &home)
-        .env("XDG_CONFIG_HOME", &xdg)
-        .stdin(Stdio::null())
-        .output()
+    let global_policy = xdg.join("ai-jail/config.toml");
+    fs::write(
+        &global_policy,
+        "[profiles.remote]\nprofile_version = 1\nnetwork = true\n",
+    )
+    .unwrap();
+    fs::set_permissions(&global_policy, fs::Permissions::from_mode(0o600))
         .unwrap();
-    assert!(
-        dry_run.status.success(),
-        "--network --dry-run failed: {}",
-        String::from_utf8_lossy(&dry_run.stderr)
-    );
+
+    for (flags, via_profile) in [
+        (&["--network"][..], false),
+        (&["--profile", "remote"][..], true),
+    ] {
+        let status_out = Command::new(common::ai_jail())
+            .args(flags)
+            .args(["status", "--json", "--", "claude"])
+            .current_dir(&project)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &xdg)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let status_stderr = String::from_utf8_lossy(&status_out.stderr);
+        assert!(status_out.status.success(), "{status_stderr}");
+        let value: serde_json::Value =
+            serde_json::from_slice(&status_out.stdout).unwrap();
+        assert!(
+            value["grants"]["open"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item == "unrestricted_network"),
+            "{value}"
+        );
+        assert_eq!(
+            status_stderr.contains("profile=remote widens=network"),
+            via_profile,
+            "{status_stderr}"
+        );
+
+        let dry_run = Command::new(common::ai_jail())
+            .args(flags)
+            .args(["--dry-run", "--", "claude"])
+            .current_dir(&project)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &xdg)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            dry_run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&dry_run.stderr)
+        );
+    }
 
     // Explicit CLI --allow-host combined with --network still fails closed.
     let explicit_conflict = Command::new(common::ai_jail())
@@ -1155,15 +1183,28 @@ fn saved_developer_baseline_allows_one_off_cli_network_override() {
             .contains("mutually exclusive")
     );
 
-    // Saved project profile remains filtered (network = true was not persisted).
-    let policy_path = fs::read_dir(xdg.join("ai-jail/projects"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    let policy = fs::read_to_string(policy_path).unwrap();
-    assert!(policy.contains("api.anthropic.com"), "{policy}");
-    assert!(!policy.contains("network = true"), "{policy}");
+    let proxy_secret_conflict = Command::new(common::ai_jail())
+        .args([
+            "--network",
+            "--secret",
+            "AI_JAIL_281_FIXTURE=api.anthropic.com",
+            "status",
+            "--json",
+            "--",
+            "claude",
+        ])
+        .current_dir(&project)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!proxy_secret_conflict.status.success());
+    assert!(
+        String::from_utf8_lossy(&proxy_secret_conflict.stderr)
+            .contains("--secret requires filtered egress")
+    );
+
+    assert_eq!(fs::read_to_string(policy_path).unwrap(), saved_policy);
     let _ = fs::remove_dir_all(root);
 }

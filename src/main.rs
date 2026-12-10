@@ -173,6 +173,15 @@ fn host_has_display() -> bool {
         .any(|var| std::env::var_os(var).is_some_and(|v| !v.is_empty()))
 }
 
+fn validate_secret_egress(config: &config::Config) -> Result<(), String> {
+    if !config.secret_hosts.is_empty()
+        && config.network_mode() != config::NetworkMode::Filtered
+    {
+        return Err("--secret requires filtered egress (--allow-host); CONNECT tunnels stay opaque".into());
+    }
+    Ok(())
+}
+
 /// Phantom credentials (issue #135): validate every `secret_hosts`
 /// binding and rewrite the bound `env_pass` entries to placeholders,
 /// moving the real values into supervisor-side `SecretBinding`s for the
@@ -189,12 +198,7 @@ fn host_has_display() -> bool {
 fn prepare_secrets(
     config: &mut config::Config,
 ) -> Result<Vec<secret::SecretBinding>, String> {
-    if config.secret_hosts.is_empty() {
-        return Ok(Vec::new());
-    }
-    if config.network_mode() != config::NetworkMode::Filtered {
-        return Err("--secret requires filtered egress (--allow-host); CONNECT tunnels stay opaque".into());
-    }
+    validate_secret_egress(config)?;
     let bindings_spec: Vec<(String, String)> =
         config.secret_hosts.clone().into_iter().collect();
     let mut bindings = Vec::new();
@@ -325,8 +329,12 @@ fn validate_network_flags(config: &config::Config) -> Result<(), String> {
     }
     proxy::validate_allowlist(config.allow_hosts())?;
     proxy::validate_allowlist(config.allow_private_hosts())?;
-    if config.network_enabled() && config.has_filtered_hosts() {
-        return Err("--network and --allow-host/--allow-private-host are mutually exclusive: filtered egress and unrestricted network cannot be combined".into());
+    if config.network_enabled() {
+        if config.has_filtered_hosts() {
+            return Err("--network and --allow-host/--allow-private-host are mutually exclusive: filtered egress and unrestricted network cannot be combined".into());
+        }
+        // Automatic hosts cannot make unrestricted network filtered.
+        validate_secret_egress(config)?;
     }
     if config.browser_profile().is_some() && config.has_filtered_hosts() {
         return Err("--browser and --allow-host/--allow-private-host cannot be combined: browsers need real DNS and many domains".into());
@@ -896,7 +904,12 @@ fn strip_redundant_onboarding_api_hosts(
     if grants.allow_hosts.is_empty() || grants.network_enabled() {
         return;
     }
-    let baseline = config::merge(cli, global.clone());
+    // The saved layer may explicitly turn off unrestricted access while
+    // keeping its filtered hosts. Follow the same network precedence as
+    // the launch so those hosts are retained when that choice wins.
+    let mut inherited = global.clone();
+    inherited.network = grants.network.or(inherited.network);
+    let baseline = config::merge(cli, inherited);
     let external = if trusted_constraints {
         config::merge_trusted_project(baseline, constraints.clone())
     } else {
@@ -4009,6 +4022,53 @@ mod tests {
         assert!(noninteractive.network_enabled());
         assert!(noninteractive.allow_hosts.is_empty());
         validate_network_flags(&noninteractive).unwrap();
+    }
+
+    #[test]
+    fn saved_filtered_posture_overrides_global_unrestricted_network() {
+        let mut grants = Selection {
+            api_access: true,
+            ..Selection::default()
+        }
+        .grants("claude");
+        grants.network = Some(false);
+        let mut cli = CliArgs {
+            command: vec!["claude".into()],
+            ..CliArgs::default()
+        };
+        let global = Config {
+            network: Some(true),
+            ..Config::default()
+        };
+        let project = Path::new("/project");
+
+        let saved = build_onboarding_effective(
+            global.clone(),
+            grants.clone(),
+            &cli,
+            Config::default(),
+            project,
+            false,
+        )
+        .unwrap();
+        assert_eq!(saved.network_mode(), crate::config::NetworkMode::Filtered);
+        assert_eq!(saved.allow_hosts, ["api.anthropic.com"]);
+
+        cli.network = Some(true);
+        let override_for_launch = build_onboarding_effective(
+            global,
+            grants,
+            &cli,
+            Config::default(),
+            project,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            override_for_launch.network_mode(),
+            crate::config::NetworkMode::Full
+        );
+        validate_network_flags(&override_for_launch).unwrap();
     }
 
     #[test]

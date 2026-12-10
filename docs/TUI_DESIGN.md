@@ -116,7 +116,9 @@ The interface is dense, restrained, and optimized for careful review.
 - The network row names only unrestricted access. Its detail distinguishes the
   three effective states: offline, selected hosts through filtered egress, and
   unrestricted. A closed unrestricted row must never imply that selected-host
-  access is also closed.
+  access is also closed. If the CLI, global config, or a named profile opens
+  unrestricted network for a launch, the effective-access review shows OPEN.
+  Saved model API hosts remain in the project policy for later launches.
 - Less common human-facing grants live in one `Additional capabilities`
   screen. It shows only platform-relevant entries, never changes a preset, and
   uses the same immediate ALLOWED toggles and explicit OPEN dialogs as the main

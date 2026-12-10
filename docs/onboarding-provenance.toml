@@ -30,6 +30,23 @@ verified_by = [
 guide_sections = ["Access presets"]
 
 [[claim]]
+message_ids = []
+policy = "onboarding.one_run_unrestricted_network"
+config_fields = ["network", "allow_hosts"]
+cli_flags = ["--network", "--no-network"]
+enforced_by = [
+  "src/main.rs::strip_redundant_onboarding_api_hosts",
+  "src/main.rs::validate_network_flags",
+  "src/onboarding.rs::Selection::grants_for",
+]
+verified_by = [
+  "tests::saved_filtered_posture_overrides_global_unrestricted_network",
+  "tests::cli_network_still_refuses_explicit_filtered_hosts_and_honors_constraints",
+  "saved_developer_baseline_allows_one_off_cli_network_override",
+]
+guide_sections = ["One-run network override"]
+
+[[claim]]
 message_ids = ["AJ-ONB-001", "AJ-CHOICE-001", "AJ-GRANT-001"]
 policy = "onboarding.disclosure"
 enforced_by = [
