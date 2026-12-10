@@ -385,8 +385,12 @@ impl Runtime {
         binding_summary(&self.binding)
     }
 
+    pub(crate) fn is_open(&self) -> bool {
+        !self.binding.scope_verified
+    }
+
     pub(crate) fn summary_line(&self) -> String {
-        if self.binding.scope_verified {
+        if !self.is_open() {
             format!("- [WARN] ALLOWED: {}", self.summary())
         } else {
             format!("- [ERROR] OPEN: {}", self.summary())

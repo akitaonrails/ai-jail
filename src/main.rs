@@ -2341,7 +2341,7 @@ fn run(
                 saved,
                 &approved_env_names,
                 cli.profile.as_deref(),
-                launch_runner.forge.is_some(),
+                launch_runner.forge.as_ref(),
             )?
         );
     }

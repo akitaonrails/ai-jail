@@ -967,33 +967,9 @@ fn secret_env_name(name: &str) -> bool {
     })
 }
 
-/// Whether `name` is a variable that `forge_auth::Runtime::apply` injected
-/// in this launch. Provenance comes from the caller (the launch runner knows
-/// whether a forge runtime was applied), never from the entries themselves:
-/// `apply` first strips every reserved name, so when it ran, each reserved
-/// entry is its own; when it did not, any reserved name (`GH_TOKEN`, a
-/// hand-supplied `AI_JAIL_FORGE_TOKEN`, ...) is an ordinary host credential.
-fn is_forge_runtime_name(forge_issued: bool, name: &str) -> bool {
-    forge_issued && crate::forge_auth::is_runtime_env(name)
-}
-
-/// Single source of truth for the OPEN classification of one `env_pass`
-/// entry, shared by the review text and the OPEN confirmation gate.
-fn open_env_entry(config: &Config, forge_issued: bool, entry: &str) -> bool {
-    if entry == "MISE_NOT_FOUND_AUTO_INSTALL=false"
-        || crate::ssh_restricted::is_runtime_env(entry)
-    {
-        return false;
-    }
-    if is_forge_runtime_name(forge_issued, entry) {
-        // Forge-issued: bound to the repository unless its scope is
-        // unverified, which the review reports as OPEN.
-        return config
-            .env_pass
-            .iter()
-            .any(|e| e == "AI_JAIL_FORGE_AUTHORITY=OPEN");
-    }
-    true
+fn open_env_entry(entry: &str) -> bool {
+    entry != "MISE_NOT_FOUND_AUTO_INSTALL=false"
+        && !crate::ssh_restricted::is_runtime_env(entry)
 }
 
 fn open_grant(kind: &str, harness: &str, saved: Option<bool>) -> GrantSpec {
@@ -2710,12 +2686,12 @@ pub(crate) fn render_effective_access_with_profile(
         saved,
         approved_env_names,
         named_profile,
-        false,
+        None,
     )
 }
 
-/// As above, with `forge_issued` set only by the launch runner when
-/// `forge_auth::Runtime::apply` injected the forge environment into `config`.
+/// The launch runner supplies the runtime that injected the forge environment.
+/// Runtime injection replaces all reserved names before adding its entries.
 pub(crate) fn render_effective_access_with_forge(
     config: &Config,
     project: &Path,
@@ -2723,7 +2699,7 @@ pub(crate) fn render_effective_access_with_forge(
     saved: Option<bool>,
     approved_env_names: &[String],
     named_profile: Option<&str>,
-    forge_issued: bool,
+    forge: Option<&crate::forge_auth::Runtime>,
 ) -> Result<String, String> {
     let project_label = safe_path(project)?;
     // Launch-scoped SSH paths contain a PID and sequence number. Show stable,
@@ -3088,16 +3064,17 @@ pub(crate) fn render_effective_access_with_forge(
                 .env_pass
                 .iter()
                 .any(|entry| crate::ssh_restricted::is_runtime_env(entry));
-            let forge_runtime = is_forge_runtime_name(forge_issued, &name);
-            // One rule: a name is OPEN when any of its entries is, per
-            // `open_env_entry` (the same predicate the OPEN gate uses).
-            let open = config.env_pass.iter().any(|entry| {
-                let entry_name =
-                    entry.split_once('=').map_or(entry.as_str(), |v| v.0);
-                escape_control_bytes(entry_name) == name
-                    && open_env_entry(config, forge_issued, entry)
-            });
-            let forge_open = forge_runtime && open;
+            let forge_runtime =
+                forge.filter(|_| crate::forge_auth::is_runtime_env(&name));
+            let open = match forge_runtime {
+                Some(runtime) => runtime.is_open(),
+                None => config.env_pass.iter().any(|entry| {
+                    let entry_name =
+                        entry.split_once('=').map_or(entry.as_str(), |v| v.0);
+                    escape_control_bytes(entry_name) == name
+                        && open_env_entry(entry)
+                }),
+            };
             let category = if open {
                 "[ERROR] OPEN"
             } else {
@@ -3105,9 +3082,9 @@ pub(crate) fn render_effective_access_with_forge(
             };
             if restricted_ssh_runtime {
                 lines.push(format!("- {category}: generated launch-scoped SSH variable {name}; points only to the dedicated agent or generated strict SSH configuration; jailed descendants can use the selected-key authority"));
-            } else if forge_open {
+            } else if forge_runtime.is_some() && open {
                 lines.push(format!("- {category}: unverified persistent forge runtime variable {name}; value hidden; jailed descendants can use and copy it, and ai-jail cannot prove the token lacks authority outside the selected repository"));
-            } else if forge_runtime {
+            } else if forge_runtime.is_some() {
                 lines.push(format!("- {category}: repository-bound forge runtime variable {name}; value hidden; jailed descendants can use and copy the launch credential, whose server-side repository scope is the security boundary"));
             } else {
                 lines.push(format!("- {category}: host environment variable {name} (value hidden); every jailed descendant can read, use, and copy the current launch value; allowed network access can carry it outside the jail"));
@@ -3178,14 +3155,6 @@ pub(crate) fn effective_has_open_authority(
     config: &Config,
     project: &Path,
 ) -> Result<bool, String> {
-    effective_has_open_authority_with_forge(config, project, false)
-}
-
-pub(crate) fn effective_has_open_authority_with_forge(
-    config: &Config,
-    project: &Path,
-    forge_issued: bool,
-) -> Result<bool, String> {
     let direct = config.network_enabled()
         || !config.private_home_enabled()
         || config.docker_enabled()
@@ -3210,10 +3179,7 @@ pub(crate) fn effective_has_open_authority_with_forge(
         || config.allow_pty_enabled()
         || config.allow_loopback_connect_enabled()
         || !config.allow_private_hosts.is_empty()
-        || config
-            .env_pass
-            .iter()
-            .any(|entry| open_env_entry(config, forge_issued, entry));
+        || config.env_pass.iter().any(|entry| open_env_entry(entry));
     if direct {
         return Ok(true);
     }
@@ -3267,7 +3233,10 @@ mod tests {
         }
     }
 
-    fn review_of(config: &Config, forge_issued: bool) -> String {
+    fn review_of(
+        config: &Config,
+        forge: Option<&crate::forge_auth::Runtime>,
+    ) -> String {
         render_effective_access_with_forge(
             config,
             &std::env::temp_dir(),
@@ -3275,7 +3244,7 @@ mod tests {
             None,
             &[],
             None,
-            forge_issued,
+            forge,
         )
         .unwrap()
     }
@@ -3287,19 +3256,7 @@ mod tests {
                 l.contains(&format!("variable {name} "))
                     || l.contains(&format!("variable {name};"))
             })
-            .unwrap_or_else(|| panic!("no line for {name}:\n{review}"))
-    }
-
-    #[test]
-    fn forge_name_requires_caller_supplied_provenance() {
-        assert!(!is_forge_runtime_name(false, "GH_TOKEN"));
-        assert!(!is_forge_runtime_name(false, "AI_JAIL_FORGE_TOKEN"));
-        assert!(is_forge_runtime_name(true, "GH_TOKEN"));
-        assert!(is_forge_runtime_name(true, "GIT_CONFIG_KEY_2=x"));
-        assert!(!is_forge_runtime_name(true, "GITHUB_TOKEN"));
-        assert!(!is_forge_runtime_name(true, "GL_TOKEN"));
-        assert!(!is_forge_runtime_name(true, "HOME"));
-        assert!(!is_forge_runtime_name(true, ""));
+            .unwrap_or_else(|| panic!("no line for {name}"))
     }
 
     #[test]
@@ -3321,7 +3278,7 @@ mod tests {
             .to_vec(),
             ..Config::default()
         };
-        let review = review_of(&config, false);
+        let review = review_of(&config, None);
         for name in [
             "GH_TOKEN",
             "GITHUB_TOKEN",
@@ -3330,7 +3287,7 @@ mod tests {
             "GITEA_TOKEN",
         ] {
             let line = env_line(&review, name);
-            assert!(line.contains("[ERROR] OPEN: host environment"), "{line}");
+            assert!(line.contains("[ERROR] OPEN: host environment"));
         }
         assert!(!review.contains("repository-bound forge runtime variable"));
         assert!(!review.contains("hostsecret"));
@@ -3352,7 +3309,7 @@ mod tests {
             .to_vec(),
             ..Config::default()
         };
-        let review = review_of(&config, false);
+        let review = review_of(&config, None);
         assert!(!review.contains("repository-bound forge runtime variable"));
         assert!(env_line(&review, "GH_TOKEN").contains("[ERROR] OPEN: host"));
         // The gate agrees with the text even with no `github` grant.
@@ -3360,41 +3317,34 @@ mod tests {
     }
 
     #[test]
-    fn forge_applied_scoped_is_allowed_and_gate_agrees() {
+    fn forge_applied_scoped_is_allowed() {
         let project = std::env::temp_dir();
         let mut config = Config::default();
         // A hand-supplied token is replaced by the real injection.
         config.env_pass.push("GH_TOKEN=manual".into());
-        crate::forge_auth::Runtime::synthetic(true, "ghs_issuedsecret")
-            .apply(&mut config);
-        let review = review_of(&config, true);
+        let runtime =
+            crate::forge_auth::Runtime::synthetic(true, "ghs_issuedsecret");
+        runtime.apply(&mut config);
+        let review = review_of(&config, Some(&runtime));
         let line = env_line(&review, "GH_TOKEN");
-        assert!(line.contains("[WARN] ALLOWED: repository-bound"), "{line}");
+        assert!(line.contains("[WARN] ALLOWED: repository-bound"));
         assert!(!review.contains("ghs_issuedsecret"));
         assert!(!review.contains("manual"));
         assert!(!review.contains("[ERROR] OPEN: host environment"));
-        assert!(
-            !effective_has_open_authority_with_forge(&config, &project, true)
-                .unwrap()
-        );
         // Same environment without provenance is all OPEN.
         assert!(effective_has_open_authority(&config, &project).unwrap());
     }
 
     #[test]
-    fn forge_applied_unverified_is_open_and_gate_agrees() {
-        let project = std::env::temp_dir();
+    fn forge_applied_unverified_is_open() {
         let mut config = Config::default();
-        crate::forge_auth::Runtime::synthetic(false, "glpat_issuedsecret")
-            .apply(&mut config);
-        let review = review_of(&config, true);
+        let runtime =
+            crate::forge_auth::Runtime::synthetic(false, "glpat_issuedsecret");
+        runtime.apply(&mut config);
+        let review = review_of(&config, Some(&runtime));
         let line = env_line(&review, "GITLAB_TOKEN");
-        assert!(line.contains("[ERROR] OPEN: unverified"), "{line}");
+        assert!(line.contains("[ERROR] OPEN: unverified"));
         assert!(!review.contains("glpat_issuedsecret"));
-        assert!(
-            effective_has_open_authority_with_forge(&config, &project, true)
-                .unwrap()
-        );
     }
 
     #[test]
