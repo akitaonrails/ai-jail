@@ -110,6 +110,10 @@ The interface is dense, restrained, and optimized for careful review.
 - ALLOWED capability rows toggle immediately with `Space` or `Enter`; there is
   no redundant confirmation. Disabled broad rows say `CLOSED`; enabled broad
   rows say `OPEN`. Opening authority uses the shared confirmation dialog.
+- GitHub App permissions use `ai-jail forge setup` because setup verifies
+  the repository identity and stores the App key outside the checkout.
+  Checks and Actions are separate read-only choices there. Effective-access
+  review reports the saved forge scopes without loading the key for review.
 - Docker/Podman daemon control is a first-page OPEN capability and is closed by
   every preset. The row and detail state that daemon control can mount host
   paths and bypass filesystem isolation.

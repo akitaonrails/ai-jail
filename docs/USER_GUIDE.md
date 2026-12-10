@@ -175,6 +175,11 @@ The broad compatibility choices remain clearly OPEN:
 - On macOS, all-host-loopback access reaches every service and port on host
   loopback. Prefer `--forward-port PORT` when the port is known.
 
+For repository-scoped GitHub App access, `ai-jail forge setup` offers separate
+read-only permissions for check results and for workflow runs, logs, and
+artifacts. Both choices default to No. The effective-access review lists the
+saved scopes. See the [forge setup guide](FORGE_AUTH.md#github-app-one-time-account-setup).
+
 Opening a detail page never enables a capability. Disabling an existing choice
 updates the checkbox immediately. `Esc` returns one level; `q` cancels setup
 when focus is not inside a text field.
