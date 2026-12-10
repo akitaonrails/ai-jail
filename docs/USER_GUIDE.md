@@ -226,7 +226,8 @@ ai-jail skips the saved model API hosts for the current harness. Explicit
 hosts from the CLI or global config still conflict, even if they match a
 model API hostname. Unrestricted network also conflicts with saved custom
 hosts, private-host grants, proxy-only secrets, and forwarded or published
-ports.
+ports. Use `--no-network` to close unrestricted access while keeping any
+filtered hosts allowed by the project policy.
 
 ## Directory browser
 

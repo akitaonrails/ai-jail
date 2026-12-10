@@ -3717,7 +3717,7 @@ mod interface_profile_tests {
     --no-private-home --no-lockdown --no-display --display
     --audio --no-audio --no-github --aws --no-aws --kube --no-kube
     --gcloud --no-gcloud --docker-config --no-docker-config --kvm
-    --no-kvm --prompt-hosts --no-prompt-hosts --network --no-network
+    --no-kvm --prompt-hosts --no-prompt-hosts
     --macos-host-ipc --no-macos-host-ipc --macos-chromium
     --no-macos-chromium --macos-trustd --no-macos-trustd
     --macos-pasteboard --no-macos-pasteboard --allow-pty
