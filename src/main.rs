@@ -586,7 +586,7 @@ fn default_registry_egress_applies(config: &config::Config) -> bool {
         && config.toolchains_enabled()
         && !config.lockdown_enabled()
         && config.network.is_none()
-        && config.browser_profile.is_none()
+        && config.browser_profile().is_none()
 }
 
 /// Give a launch of a known API agent (one with a canonical API host in
@@ -606,7 +606,7 @@ fn default_agent_api_egress_applies(config: &config::Config) -> bool {
     !command::default_egress_hosts(&config.command).is_empty()
         && config.network.is_none()
         && !config.lockdown_enabled()
-        && config.browser_profile.is_none()
+        && config.browser_profile().is_none()
 }
 
 fn apply_default_egress_hosts(config: &mut config::Config) {
@@ -2973,6 +2973,18 @@ mod tests {
             browser_profile: Some("hard".into()),
             ..Config::default()
         }));
+        // --no-browser (or browser_profile = "off" | "none" | "disabled")
+        // is not a browser launch, so the default still applies.
+        for off in ["off", "none", "disabled"] {
+            assert_eq!(
+                default_registry_egress_applies(&Config {
+                    browser_profile: Some(off.into()),
+                    ..Config::default()
+                }),
+                cfg!(target_os = "linux"),
+                "browser_profile = {off:?}"
+            );
+        }
     }
 
     #[test]
@@ -3051,6 +3063,15 @@ mod tests {
         assert!(!default_agent_api_egress_applies(&claude(|c| {
             c.browser_profile = Some("hard".into());
         })));
+        // --no-browser is not a browser launch: the API host stays allowed.
+        for off in ["off", "none", "disabled"] {
+            let mut config = claude(|_| {});
+            config.browser_profile = Some(off.into());
+            assert!(
+                default_agent_api_egress_applies(&config),
+                "browser_profile = {off:?}"
+            );
+        }
     }
 
     #[test]
