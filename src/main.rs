@@ -826,6 +826,15 @@ pub(crate) fn finalize_launch_config_with_ssh(
             }
         }
     }
+    // Env files load before the automatic API-key forward below, so a key
+    // the user put in a file counts as explicit and is not replaced by the
+    // host's value.
+    if !config.env_from_file.is_empty() {
+        let mut entries =
+            config::load_env_files(&config.env_from_file, project)?;
+        entries.extend(config.env_pass);
+        config.env_pass = entries;
+    }
     if config.agent_state_enabled() {
         let harnesses: Vec<String> = config
             .effective_harnesses()
@@ -843,12 +852,6 @@ pub(crate) fn finalize_launch_config_with_ssh(
                 }
             }
         }
-    }
-    if !config.env_from_file.is_empty() {
-        let mut entries =
-            config::load_env_files(&config.env_from_file, project)?;
-        entries.extend(config.env_pass);
-        config.env_pass = entries;
     }
     let github = github_auth::prepare(&mut config, project, dry_run);
     if let Some(path) = github.config_dir.filter(|path| path.is_dir()) {
@@ -3051,6 +3054,54 @@ mod tests {
         assert!(!default_agent_api_egress_applies(&claude(|c| {
             c.browser_profile = Some("hard".into());
         })));
+    }
+
+    #[test]
+    fn env_file_api_key_is_not_replaced_by_the_host_key() {
+        let _env = ENV_LOCK.lock().unwrap();
+        let _key = EnvVarGuard::set("ANTHROPIC_API_KEY", "from-host");
+        let root = std::env::temp_dir()
+            .join(format!("ai-jail-env-file-api-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let file = root.join("agent.env");
+        std::fs::write(&file, "ANTHROPIC_API_KEY=from-file\n").unwrap();
+        std::fs::set_permissions(
+            &file,
+            std::os::unix::fs::PermissionsExt::from_mode(0o600),
+        )
+        .unwrap();
+        let host = [("ANTHROPIC_API_KEY".to_string(), "from-host".to_string())];
+        let resolved = |env_from_file: Vec<std::path::PathBuf>| {
+            let finalized = finalize_launch_config(
+                Config {
+                    command: vec!["claude".into()],
+                    env_from_file,
+                    ..Config::default()
+                },
+                &project,
+                true,
+            )
+            .unwrap();
+            let mut env = Vec::new();
+            crate::config::apply_env_pass(
+                &mut env,
+                &finalized.config.env_pass,
+                &host,
+            );
+            env.into_iter()
+                .find(|(name, _)| name == "ANTHROPIC_API_KEY")
+                .map(|(_, value)| value)
+        };
+
+        // With agent state on, the host key is forwarded automatically...
+        let forwarded = resolved(Vec::new());
+        // ...but a key the user put in --env-from-file is explicit and wins.
+        let from_file = resolved(vec![file]);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(forwarded.as_deref(), Some("from-host"));
+        assert_eq!(from_file.as_deref(), Some("from-file"));
     }
 
     #[test]
