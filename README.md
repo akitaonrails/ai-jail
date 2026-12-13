@@ -72,7 +72,9 @@ group-writable store without the sticky bit is refused, because a group member
 could then replace the binary. A single-user store owned by the invoking user
 does not qualify either.
 macOS uses Apple's deprecated `/usr/bin/sandbox-exec` interface. Windows is not
-supported; use WSL2 and the Linux backend inside it.
+supported; use WSL2 and the Linux backend inside it. On WSL2, `--gpu`
+passes through `/dev/dxg` when the device is available. The WSL2 GPU driver
+and its userspace libraries must already work in the distribution.
 
 ## Quick start
 
@@ -625,6 +627,9 @@ filtered egress with `github.com` only (`--no-network` disables both the agent
 and registry defaults while a non-empty allow-list keeps egress filtered rather
 than fully offline). `--network` and `--lockdown` keep their existing behavior.
 
+`--no-browser` leaves these automatic defaults in place whenever the
+usual network and lockdown settings allow them.
+
 `--no-toolchains` (or `no_toolchains = true`) disables both the cache maps
 and the registry default together. Repository constraints may disable it but
 cannot enable it, and `--lockdown` disables it outright.
@@ -722,7 +727,8 @@ config). Each file must be user-owned, a regular file (never a symlink),
 mode 0600 or stricter, and live outside the project directory — any
 violation fails the launch. The format is strict `KEY=VALUE` lines (`#`
 comments and blank lines are skipped; no `export` prefix, no quote
-stripping). Entries apply like `--env`, and `--env` wins on conflicts.
+stripping). File entries override automatic harness API-key forwarding.
+An explicit `--env` entry takes precedence over a file entry.
 Validation and reading use the same opened file descriptor. Directory
 aliases remain supported, but aliases into the project are refused.
 File and directory permissions are never changed.

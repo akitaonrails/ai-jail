@@ -1004,6 +1004,17 @@ fn docker_host_socket_path(value: &str) -> Option<PathBuf> {
     path.is_absolute().then_some(path)
 }
 
+#[cfg(target_os = "linux")]
+const WSL_GPU_DEVICE: &str = "/dev/dxg";
+
+#[cfg(target_os = "linux")]
+fn is_wsl_gpu_device(path: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+
+    path.symlink_metadata()
+        .is_ok_and(|metadata| metadata.file_type().is_char_device())
+}
+
 /// Unlike [`path_exists`], this rejects a symlink whose target cannot
 /// be stat'd. bwrap resolves the link itself and aborts the entire
 /// launch with `Can't find source path ...: Permission denied`, so an

@@ -147,6 +147,10 @@ values. `Directory access` lists extra directories as `READ-ONLY` or
 `READ/WRITE`. Selected-key SSH lists keys, destinations, and lifetime.
 `Additional capabilities` lists each enabled item as `ALLOWED` or `OPEN`. You
 open those editors only when you want to add, remove, or change an entry.
+On WSL2, the GPU devices capability (or `--gpu`) exposes `/dev/dxg` when
+present. Your WSL2 GPU driver and userspace libraries must already work in
+the distribution. `--lockdown` disables GPU passthrough.
+
 Every configurable detail also includes `Use when`, with a concrete example of
 why the authority may be needed. For example, Wayland display access is useful
 when GUI applications must open so the harness can run, instrument, or debug

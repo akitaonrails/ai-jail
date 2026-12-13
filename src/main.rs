@@ -586,7 +586,8 @@ fn default_registry_egress_applies(config: &config::Config) -> bool {
         && config.toolchains_enabled()
         && !config.lockdown_enabled()
         && config.network.is_none()
-        && (config.browser_profile.is_none() || config.browser_profile_disabled())
+        && (config.browser_profile.is_none()
+            || config.browser_profile_disabled())
 }
 
 /// Give a launch of a known API agent (one with a canonical API host in
@@ -606,7 +607,8 @@ fn default_agent_api_egress_applies(config: &config::Config) -> bool {
     !command::default_egress_hosts(&config.command).is_empty()
         && config.network.is_none()
         && !config.lockdown_enabled()
-        && (config.browser_profile.is_none() || config.browser_profile_disabled())
+        && (config.browser_profile.is_none()
+            || config.browser_profile_disabled())
 }
 
 fn apply_default_egress_hosts(config: &mut config::Config) {
@@ -3101,11 +3103,12 @@ mod tests {
         )
         .unwrap();
         let host = [("ANTHROPIC_API_KEY".to_string(), "from-host".to_string())];
-        let resolved = |env_from_file: Vec<std::path::PathBuf>| {
+        let resolved = |env_from_file, env_pass| {
             let finalized = finalize_launch_config(
                 Config {
                     command: vec!["claude".into()],
                     env_from_file,
+                    env_pass,
                     ..Config::default()
                 },
                 &project,
@@ -3123,13 +3126,14 @@ mod tests {
                 .map(|(_, value)| value)
         };
 
-        // With agent state on, the host key is forwarded automatically...
-        let forwarded = resolved(Vec::new());
-        // ...but a key the user put in --env-from-file is explicit and wins.
-        let from_file = resolved(vec![file]);
+        let forwarded = resolved(vec![], vec![]);
+        let from_file = resolved(vec![file.clone()], vec![]);
+        let from_cli =
+            resolved(vec![file], vec!["ANTHROPIC_API_KEY=from-cli".into()]);
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(forwarded.as_deref(), Some("from-host"));
         assert_eq!(from_file.as_deref(), Some("from-file"));
+        assert_eq!(from_cli.as_deref(), Some("from-cli"));
     }
 
     #[test]
