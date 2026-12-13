@@ -3697,7 +3697,7 @@ mod interface_profile_tests {
     /// `Config` fields already missing from the guide at f0dc67e.
     const UNDOCUMENTED_FIELDS_AT_F0DC67E: &str = r"
     rw_maps overlay_maps hide_dotdirs mask deny_paths mask_exceptions
-    deny_path_exceptions no_gpu no_docker tailscale no_display audio
+    deny_path_exceptions no_docker tailscale no_display audio
     aws kube gcloud docker_config kvm prompt_hosts macos_host_ipc
     macos_chromium macos_trustd macos_pasteboard allow_pty
     allow_loopback_listen terminal_appearance
@@ -3722,8 +3722,8 @@ mod interface_profile_tests {
     --no-macos-chromium --macos-trustd --no-macos-trustd
     --macos-pasteboard --no-macos-pasteboard --allow-pty
     --no-allow-pty --allow-loopback-listen --no-allow-loopback-listen
-    --allow-loopback-connect --no-allow-loopback-connect --no-gpu
-    --gpu --no-docker --docker --tailscale --no-tailscale --landlock
+    --allow-loopback-connect --no-allow-loopback-connect
+    --no-docker --docker --tailscale --no-tailscale --landlock
     --no-landlock --seccomp --no-seccomp --rlimits --no-rlimits --ssh
     --no-ssh --pictures --no-pictures --clean
     --rw-map --overlay-map --map --mask --deny-path
@@ -3846,6 +3846,24 @@ mod interface_profile_tests {
             );
             assert!(!documented(name, GUIDE), "{name} is documented now");
         }
+    }
+
+    #[test]
+    fn user_guide_documents_wsl_gpu_device_access() {
+        let guide = GUIDE
+            .split_once("## Capability review")
+            .unwrap()
+            .1
+            .split("\n## ")
+            .next()
+            .unwrap();
+        for name in ["/dev/dxg", "--gpu", "--no-gpu", "no_gpu", "--lockdown"] {
+            assert!(
+                documented(name, guide),
+                "{name} missing from capability review"
+            );
+        }
+        assert!(TUI_DESIGN.contains("/dev/dxg"));
     }
 
     #[test]

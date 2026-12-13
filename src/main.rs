@@ -586,7 +586,8 @@ fn default_registry_egress_applies(config: &config::Config) -> bool {
         && config.toolchains_enabled()
         && !config.lockdown_enabled()
         && config.network.is_none()
-        && config.browser_profile.is_none()
+        && (config.browser_profile.is_none()
+            || config.browser_profile_disabled())
 }
 
 /// Give a launch of a known API agent (one with a canonical API host in
@@ -606,7 +607,8 @@ fn default_agent_api_egress_applies(config: &config::Config) -> bool {
     !command::default_egress_hosts(&config.command).is_empty()
         && config.network.is_none()
         && !config.lockdown_enabled()
-        && config.browser_profile.is_none()
+        && (config.browser_profile.is_none()
+            || config.browser_profile_disabled())
 }
 
 fn apply_default_egress_hosts(config: &mut config::Config) {
@@ -826,6 +828,15 @@ pub(crate) fn finalize_launch_config_with_ssh(
             }
         }
     }
+    // Env files load before the automatic API-key forward below, so a key
+    // the user put in a file counts as explicit and is not replaced by the
+    // host's value.
+    if !config.env_from_file.is_empty() {
+        let mut entries =
+            config::load_env_files(&config.env_from_file, project)?;
+        entries.extend(config.env_pass);
+        config.env_pass = entries;
+    }
     if config.agent_state_enabled() {
         let harnesses: Vec<String> = config
             .effective_harnesses()
@@ -843,12 +854,6 @@ pub(crate) fn finalize_launch_config_with_ssh(
                 }
             }
         }
-    }
-    if !config.env_from_file.is_empty() {
-        let mut entries =
-            config::load_env_files(&config.env_from_file, project)?;
-        entries.extend(config.env_pass);
-        config.env_pass = entries;
     }
     let github = github_auth::prepare(&mut config, project, dry_run);
     if let Some(path) = github.config_dir.filter(|path| path.is_dir()) {
@@ -2973,6 +2978,22 @@ mod tests {
             browser_profile: Some("hard".into()),
             ..Config::default()
         }));
+        // --no-browser (or browser_profile = "off" | "none" | "disabled")
+        // is not a browser launch, so the default still applies.
+        for off in ["off", "none", "disabled"] {
+            assert_eq!(
+                default_registry_egress_applies(&Config {
+                    browser_profile: Some(off.into()),
+                    ..Config::default()
+                }),
+                cfg!(target_os = "linux"),
+                "browser_profile = {off:?}"
+            );
+        }
+        assert!(!default_registry_egress_applies(&Config {
+            browser_profile: Some("unknown".into()),
+            ..Config::default()
+        }));
     }
 
     #[test]
@@ -3051,6 +3072,68 @@ mod tests {
         assert!(!default_agent_api_egress_applies(&claude(|c| {
             c.browser_profile = Some("hard".into());
         })));
+        // --no-browser is not a browser launch: the API host stays allowed.
+        for off in ["off", "none", "disabled"] {
+            let mut config = claude(|_| {});
+            config.browser_profile = Some(off.into());
+            assert!(
+                default_agent_api_egress_applies(&config),
+                "browser_profile = {off:?}"
+            );
+        }
+        assert!(!default_agent_api_egress_applies(&claude(|c| {
+            c.browser_profile = Some("unknown".into());
+        })));
+    }
+
+    #[test]
+    fn env_file_api_key_is_not_replaced_by_the_host_key() {
+        let _env = ENV_LOCK.lock().unwrap();
+        let _key = EnvVarGuard::set("ANTHROPIC_API_KEY", "from-host");
+        let root = std::env::temp_dir()
+            .join(format!("ai-jail-env-file-api-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let file = root.join("agent.env");
+        std::fs::write(&file, "ANTHROPIC_API_KEY=from-file\n").unwrap();
+        std::fs::set_permissions(
+            &file,
+            std::os::unix::fs::PermissionsExt::from_mode(0o600),
+        )
+        .unwrap();
+        let host = [("ANTHROPIC_API_KEY".to_string(), "from-host".to_string())];
+        let resolved = |env_from_file, env_pass| {
+            let finalized = finalize_launch_config(
+                Config {
+                    command: vec!["claude".into()],
+                    env_from_file,
+                    env_pass,
+                    ..Config::default()
+                },
+                &project,
+                true,
+            )
+            .unwrap();
+            let mut env = Vec::new();
+            crate::config::apply_env_pass(
+                &mut env,
+                &finalized.config.env_pass,
+                &host,
+            );
+            env.into_iter()
+                .find(|(name, _)| name == "ANTHROPIC_API_KEY")
+                .map(|(_, value)| value)
+        };
+
+        let forwarded = resolved(vec![], vec![]);
+        let from_file = resolved(vec![file.clone()], vec![]);
+        let from_cli =
+            resolved(vec![file], vec!["ANTHROPIC_API_KEY=from-cli".into()]);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(forwarded.as_deref(), Some("from-host"));
+        assert_eq!(from_file.as_deref(), Some("from-file"));
+        assert_eq!(from_cli.as_deref(), Some("from-cli"));
     }
 
     #[test]

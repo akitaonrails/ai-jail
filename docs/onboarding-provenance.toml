@@ -305,3 +305,17 @@ verified_by = [
   "cli::interface_profile_tests::user_guide_introduces_the_named_profile_apart_from_onboarding",
 ]
 guide_sections = ["Named profiles"]
+
+[[claim]]
+message_ids = []
+policy = "onboarding.wsl_gpu_devices"
+config_fields = ["no_gpu", "lockdown"]
+cli_flags = ["--gpu", "--no-gpu"]
+enforced_by = [
+  "src/sandbox/bwrap.rs::discover_gpu",
+  "src/sandbox/landlock.rs::collect_gpu_paths",
+]
+verified_by = [
+  "cli::interface_profile_tests::user_guide_documents_wsl_gpu_device_access",
+]
+guide_sections = ["Capability review"]

@@ -38,7 +38,7 @@
 //    restricted by the kernel's own permission checks.
 //  - /dev is read-write: bwrap creates a minimal private /dev
 //    (null, zero, random, urandom, tty). GPU passthrough needs
-//    write access to /dev/nvidia* and /dev/dri/*.
+//    write access to /dev/nvidia*, /dev/dri/*, and /dev/dxg on WSL2.
 //  - /tmp is read-write: language runtimes and build tools
 //    create temporary files here.
 //  - $HOME is a tmpfs: Landlock allows writes because the real
@@ -844,7 +844,7 @@ fn collect_normal_paths_with_mounted_paths(
     }
 
     // GPU devices: read-write — needed for CUDA/OpenCL/Vulkan
-    // workloads. Grants access to /dev/nvidia* and /dev/dri/*.
+    // workloads, including /dev/dxg on WSL2.
     // Controlled by --no-gpu config flag.
     if config.gpu_enabled() {
         collect_gpu_paths(&mut rw, verbose);
@@ -1033,7 +1033,7 @@ fn collect_tailscale_path(rw: &mut Vec<PathBuf>, sock: &Path, verbose: bool) {
 /// Grant rw access to GPU device nodes.
 ///
 /// Covers NVIDIA (/dev/nvidia0, /dev/nvidiactl, /dev/nvidia-uvm,
-/// etc.) and DRI (/dev/dri/card*, /dev/dri/renderD*). These are
+/// etc.), DRI (/dev/dri/card*, /dev/dri/renderD*), and WSL2 (/dev/dxg). These are
 /// needed for CUDA, OpenCL, and Vulkan workloads that some AI
 /// agents run (e.g. local model inference). Note: AMD RDNA GPUs
 /// are accessed through DRI, not separate device nodes.
@@ -1060,6 +1060,14 @@ fn collect_gpu_paths(rw: &mut Vec<PathBuf>, verbose: bool) {
             output::verbose("Landlock: gpu /dev/dri rw");
         }
         rw.push(dri);
+    }
+
+    let dxg = PathBuf::from(super::WSL_GPU_DEVICE);
+    if super::is_wsl_gpu_device(&dxg) {
+        if verbose {
+            output::verbose("Landlock: gpu /dev/dxg rw");
+        }
+        rw.push(dxg);
     }
 }
 

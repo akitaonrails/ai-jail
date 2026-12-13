@@ -3707,7 +3707,24 @@ fn discover_gpu(verbose: bool) -> Vec<Mount> {
         });
     }
 
+    mounts.extend(discover_wsl_gpu_at(
+        Path::new(super::WSL_GPU_DEVICE),
+        verbose,
+    ));
     mounts
+}
+
+fn discover_wsl_gpu_at(path: &Path, verbose: bool) -> Option<Mount> {
+    if !super::is_wsl_gpu_device(path) {
+        return None;
+    }
+    if verbose {
+        output::verbose(&format!("gpu: {}", path.display()));
+    }
+    Some(Mount::DevBind {
+        src: path.to_path_buf(),
+        dest: path.to_path_buf(),
+    })
 }
 
 /// `/dev/kvm` for hardware-accelerated virtualization (QEMU,
@@ -5351,6 +5368,56 @@ mod tests {
         for sub in AUDIO_SOCKET_SUBPATHS {
             assert!(!args.iter().any(|arg| arg.contains(sub)));
         }
+    }
+
+    #[test]
+    fn wsl_gpu_uses_a_device_bind_for_character_devices() {
+        let device = Path::new("/dev/null");
+        let mount = discover_wsl_gpu_at(device, false).unwrap();
+        assert_eq!(mount.to_args(), ["--dev-bind", "/dev/null", "/dev/null"]);
+        assert!(discover_wsl_gpu_at(Path::new("/dev"), false).is_none());
+        assert!(
+            discover_wsl_gpu_at(Path::new("/dev/no-such-ai-jail-gpu"), false)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn wsl_gpu_mount_discovery_respects_gpu_and_lockdown_settings() {
+        let guard =
+            SandboxGuard::test_with_hosts(PathBuf::from("/tmp/test-hosts"));
+        let sources = MountSources::from_guard(&guard);
+        let dxg = super::super::WSL_GPU_DEVICE;
+        let has_dxg = |config: &Config| {
+            discover_mounts_full(
+                config,
+                &std::env::temp_dir(),
+                &sources,
+                false,
+                false,
+            )
+            .unwrap()
+            .gpu
+            .iter()
+            .any(|mount| mount.to_args() == ["--dev-bind", dxg, dxg])
+        };
+
+        assert!(!has_dxg(&Config {
+            no_gpu: Some(true),
+            ..minimal_test_config()
+        }));
+        assert!(!has_dxg(&Config {
+            lockdown: Some(true),
+            no_gpu: Some(false),
+            ..minimal_test_config()
+        }));
+        assert_eq!(
+            has_dxg(&Config {
+                no_gpu: Some(false),
+                ..minimal_test_config()
+            }),
+            super::super::is_wsl_gpu_device(Path::new(dxg))
+        );
     }
 
     #[test]

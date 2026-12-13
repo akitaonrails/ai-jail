@@ -145,6 +145,10 @@ The interface is dense, restrained, and optimized for careful review.
   a global `protect_git_metadata = true` policy; when active, the complete
   effective-access review reports `Git metadata protection: ENABLED`.
 
+The Linux GPU devices choice covers WSL2's `/dev/dxg` under the same grant
+as native Linux GPU devices. The access review describes it as direct host
+device access.
+
 ## Directory chooser
 
 - Starts from the canonical project parent or the last browsed directory,
