@@ -316,7 +316,6 @@ enforced_by = [
   "src/sandbox/landlock.rs::collect_gpu_paths",
 ]
 verified_by = [
-  "sandbox::bwrap::tests::wsl_gpu_uses_a_device_bind_for_character_devices",
-  "sandbox::bwrap::tests::wsl_gpu_mount_discovery_respects_gpu_and_lockdown_settings",
+  "cli::interface_profile_tests::user_guide_documents_wsl_gpu_device_access",
 ]
 guide_sections = ["Capability review"]
