@@ -586,7 +586,7 @@ fn default_registry_egress_applies(config: &config::Config) -> bool {
         && config.toolchains_enabled()
         && !config.lockdown_enabled()
         && config.network.is_none()
-        && config.browser_profile().is_none()
+        && (config.browser_profile.is_none() || config.browser_profile_disabled())
 }
 
 /// Give a launch of a known API agent (one with a canonical API host in
@@ -606,7 +606,7 @@ fn default_agent_api_egress_applies(config: &config::Config) -> bool {
     !command::default_egress_hosts(&config.command).is_empty()
         && config.network.is_none()
         && !config.lockdown_enabled()
-        && config.browser_profile().is_none()
+        && (config.browser_profile.is_none() || config.browser_profile_disabled())
 }
 
 fn apply_default_egress_hosts(config: &mut config::Config) {
@@ -2988,6 +2988,10 @@ mod tests {
                 "browser_profile = {off:?}"
             );
         }
+        assert!(!default_registry_egress_applies(&Config {
+            browser_profile: Some("unknown".into()),
+            ..Config::default()
+        }));
     }
 
     #[test]
@@ -3075,6 +3079,9 @@ mod tests {
                 "browser_profile = {off:?}"
             );
         }
+        assert!(!default_agent_api_egress_applies(&claude(|c| {
+            c.browser_profile = Some("unknown".into());
+        })));
     }
 
     #[test]
