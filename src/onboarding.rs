@@ -2984,7 +2984,7 @@ pub(crate) fn render_effective_access_with_forge(
         lines.push(format!("- [WARN] ALLOWED: public hosts {}; filtered TCP connections; named hosts and subdomains with private/loopback resolution blocked; services can receive readable jail data", config.allow_hosts.iter().map(|v| escape_control_bytes(v)).collect::<Vec<_>>().join(", ")));
     }
     if !config.allow_private_hosts.is_empty() {
-        lines.push(format!("- [ERROR] OPEN: private-capable hosts {}; filtered TCP connections; named hosts may resolve to RFC1918/ULA/CGNAT addresses while metadata/link-local/loopback remain blocked; private services can receive readable jail data", config.allow_private_hosts.iter().map(|v| escape_control_bytes(v)).collect::<Vec<_>>().join(", ")));
+        lines.push(format!("- [ERROR] OPEN: private-capable hosts {}. Each entry allows its named port or ports 443 and 80 if omitted. Private services can receive readable jail data. Metadata, link-local, and loopback addresses stay blocked.", config.allow_private_hosts.iter().map(|v| escape_control_bytes(v)).collect::<Vec<_>>().join(", ")));
     }
     for (label, ports, effect) in [
         (

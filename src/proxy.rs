@@ -75,9 +75,9 @@ pub(crate) struct ProxyConfig {
     /// and 80 unless it names one (`github.com:22`, `[::1]:8443`), see
     /// [`allowlist_permits`].
     pub allowlist: Vec<String>,
-    /// Trusted hosts allowed to resolve to private/CGNAT addresses. These
-    /// entries are also present in `allowlist`; this second list only grants
-    /// the narrow address-range exception.
+    /// Trusted endpoints allowed to resolve to private/CGNAT addresses.
+    /// These entries are also present in `allowlist`. The address-range
+    /// exception applies to the ports permitted by each entry.
     pub allow_private_hosts: Vec<String>,
     /// Maximum simultaneous connections; excess is refused with 503.
     pub max_connections: usize,
@@ -1040,8 +1040,9 @@ fn prompt_verdict(
     let prompt = shared.config.prompt.as_ref()?;
     let mut internal: Vec<IpAddr> = Vec::new();
     let mut offerable = false;
-    for ip in addrs.iter().map(SocketAddr::ip) {
-        if address_is_allowed(host, &ip, &shared.config) {
+    for addr in addrs {
+        let ip = addr.ip();
+        if address_is_allowed(host, addr, &shared.config) {
             offerable = true;
         } else if is_internal_class(&ip) {
             offerable = true;
@@ -1428,7 +1429,7 @@ fn dial_resolved(
 ) -> Result<TcpStream, Reject> {
     let mut any_dialable = false;
     for addr in addrs {
-        if !dialable(host, &addr.ip(), config, internal_ok) {
+        if !dialable(host, addr, config, internal_ok) {
             // The caller records one deny verdict for the request; the
             // per-answer class detail stays internal to this filter.
             continue;
@@ -1451,12 +1452,12 @@ fn dial_resolved(
 
 fn dialable(
     host: &str,
-    ip: &IpAddr,
+    addr: &SocketAddr,
     config: &ProxyConfig,
     internal_ok: bool,
 ) -> bool {
-    address_is_allowed(host, ip, config)
-        || (internal_ok && is_internal_class(ip))
+    address_is_allowed(host, addr, config)
+        || (internal_ok && is_internal_class(&addr.ip()))
 }
 
 /// Private and carrier-grade NAT ranges: the only classes a trusted grant
@@ -1469,12 +1470,17 @@ fn is_internal_class(ip: &IpAddr) -> bool {
     )
 }
 
-fn address_is_allowed(host: &str, ip: &IpAddr, config: &ProxyConfig) -> bool {
-    if denied_class(ip).is_none() || config.danger_allow_private {
+fn address_is_allowed(
+    host: &str,
+    addr: &SocketAddr,
+    config: &ProxyConfig,
+) -> bool {
+    let ip = addr.ip();
+    if denied_class(&ip).is_none() || config.danger_allow_private {
         return true;
     }
-    is_internal_class(ip)
-        && allowlist_matches(&config.allow_private_hosts, host)
+    is_internal_class(&ip)
+        && allowlist_permits(&config.allow_private_hosts, host, addr.port())
 }
 
 /// Parse an absolute-form request line (`METHOD http://host[:port]/...
@@ -2523,9 +2529,30 @@ mod tests {
 
         for addr in ["10.1.2.3", "192.168.1.4", "100.64.1.2", "fd00::1"] {
             let ip: IpAddr = addr.parse().unwrap();
-            assert!(address_is_allowed("gitlab.example.com", &ip, &config));
-            assert!(address_is_allowed("ci.gitlab.example.com", &ip, &config));
-            assert!(!address_is_allowed("other.example.com", &ip, &config));
+            for port in DEFAULT_ALLOWED_PORTS {
+                let endpoint = SocketAddr::from((ip, port));
+                assert!(address_is_allowed(
+                    "gitlab.example.com",
+                    &endpoint,
+                    &config
+                ));
+                assert!(address_is_allowed(
+                    "ci.gitlab.example.com",
+                    &endpoint,
+                    &config
+                ));
+                assert!(!address_is_allowed(
+                    "other.example.com",
+                    &endpoint,
+                    &config
+                ));
+            }
+            let custom_port = SocketAddr::from((ip, 8000));
+            assert!(!address_is_allowed(
+                "gitlab.example.com",
+                &custom_port,
+                &config
+            ));
         }
         for addr in [
             "0.0.0.0",
@@ -2538,13 +2565,42 @@ mod tests {
             "ff02::1",
         ] {
             let ip: IpAddr = addr.parse().unwrap();
-            assert!(!address_is_allowed("gitlab.example.com", &ip, &config));
+            let endpoint = SocketAddr::from((ip, 443));
+            assert!(!address_is_allowed(
+                "gitlab.example.com",
+                &endpoint,
+                &config
+            ));
         }
         assert!(address_is_allowed(
             "gitlab.example.com",
-            &"93.184.216.34".parse().unwrap(),
+            &"93.184.216.34:443".parse().unwrap(),
             &config
         ));
+    }
+
+    #[test]
+    fn private_host_grant_uses_the_explicit_port() {
+        let mut config = ProxyConfig::new(entries(&[
+            "llm.example.test:8000",
+            "llm.example.test",
+        ]));
+        config.allow_private_hosts = entries(&["llm.example.test:8000"]);
+        for (endpoint, permitted) in [
+            ("100.64.0.1:8000", true),
+            ("[fd00::1]:8000", true),
+            ("100.64.0.1:443", false),
+            ("127.0.0.1:8000", false),
+        ] {
+            assert_eq!(
+                address_is_allowed(
+                    "llm.example.test",
+                    &endpoint.parse().unwrap(),
+                    &config
+                ),
+                permitted
+            );
+        }
     }
 
     #[test]
@@ -2927,16 +2983,33 @@ mod tests {
         let cgnat: IpAddr = "100.64.0.1".parse().unwrap();
         let public: IpAddr = "203.0.113.5".parse().unwrap();
         for ip in [private, cgnat, public] {
-            assert!(dialable("h.test", &ip, &config, true), "{ip}");
+            let endpoint = SocketAddr::from((ip, 443));
+            assert!(dialable("h.test", &endpoint, &config, true), "{ip}");
         }
-        assert!(!dialable("h.test", &private, &config, false));
-        assert!(!dialable("h.test", &cgnat, &config, false));
-        assert!(dialable("h.test", &public, &config, false));
+        assert!(!dialable(
+            "h.test",
+            &SocketAddr::from((private, 443)),
+            &config,
+            false
+        ));
+        assert!(!dialable(
+            "h.test",
+            &SocketAddr::from((cgnat, 443)),
+            &config,
+            false
+        ));
+        assert!(dialable(
+            "h.test",
+            &SocketAddr::from((public, 443)),
+            &config,
+            false
+        ));
         for never in
             ["127.0.0.1", "169.254.169.254", "::1", "fe80::1", "0.0.0.0"]
         {
             let ip: IpAddr = never.parse().unwrap();
-            assert!(!dialable("h.test", &ip, &config, true), "{never}");
+            let endpoint = SocketAddr::from((ip, 443));
+            assert!(!dialable("h.test", &endpoint, &config, true), "{never}");
         }
     }
 

@@ -73,7 +73,9 @@ or integration rather than saved sandbox authority.
   limit name; every effective limit, its source and the CPU grace are shown
   by `--dry-run` as `rlimit name=… soft=… hard=… source=…`)
 - Filtered egress policy: `--allow-host`, `--allow-private-host`,
-  `--prompt-hosts`, `--no-prompt-hosts`
+  `--prompt-hosts`, `--no-prompt-hosts`. Both host flags accept
+  `HOST[:PORT]`. The effective-access review and CLI preview preserve the
+  port in each entry.
 - Port bridges: `--forward-port`, `--publish-port`
 - Environment/secret sources: `--env-from-file`, `--secret`
 - Harness-specific path override: `--claude-dir`

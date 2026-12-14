@@ -317,15 +317,15 @@ resolver is not fenced). It cannot combine with `--network` or `--browser`,
 Legacy repository `.ai-jail` policy may only shrink the list during migration,
 never grow it.
 
-Private, ULA, and carrier-grade NAT answers stay blocked by default even for
-an allowed hostname. For a self-hosted service, use the narrower trusted grant
-`--allow-private-host gitlab.example.com` (or
-`allow_private_hosts = ["gitlab.example.com"]` in
-`~/.config/ai-jail/config.toml`). It also
-allows the host and its subdomains through filtered egress, but only relaxes
-those private address classes; loopback, link-local, multicast, unspecified,
-and cloud-metadata addresses remain blocked. Repository policy cannot add this
-capability.
+Private, ULA, and carrier-grade NAT addresses are blocked by default, even for
+an allowed hostname. For a self-hosted service, use the trusted
+`--allow-private-host HOST[:PORT]` flag or an `allow_private_hosts` entry in
+`~/.config/ai-jail/config.toml`. It allows the host and its subdomains on ports
+443 and 80 when the port is omitted, or only on the named port. For example,
+`--allow-private-host llm.internal.example:8000` allows port 8000 for that host.
+Loopback, link-local, multicast, unspecified, and cloud-metadata addresses stay
+blocked. Repository policy cannot grant this access. See
+[Connect to a private endpoint](docs/USER_GUIDE.md#connect-to-a-private-endpoint).
 
 On Linux, `--prompt-hosts` (or `prompt_hosts = true` in
 `~/.config/ai-jail/config.toml`)
@@ -1089,7 +1089,8 @@ ai-jail [OPTIONS] [--] [COMMAND [ARGS...]]
 --forward-port PORT             relay host 127.0.0.1:PORT into the sandbox (Linux and macOS, repeatable)
 --allow-loopback-connect        OPEN: reach ALL host loopback services (macOS only; default off)
 --publish-port PORT             expose the sandbox's 127.0.0.1:PORT on the host's 127.0.0.1:PORT (Linux, repeatable)
---allow-private-host HOST       allow one named host to resolve to private/ULA/CGNAT addresses (repeatable)
+--allow-private-host HOST[:PORT]
+                               allow private/ULA/CGNAT egress on ports 443 and 80 or the named port (repeatable)
 --prompt-hosts / --no-prompt-hosts  ask via a desktop notification before refusing an unlisted host (Linux, default off)
 --inherit-env / --no-inherit-env  pass the full parent environment (default: allowlist)
 --update-check / --no-update-check  host-side version check (default off)
