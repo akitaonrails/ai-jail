@@ -123,6 +123,8 @@ The interface is dense, restrained, and optimized for careful review.
   access is also closed. If the CLI, global config, or a named profile opens
   unrestricted network for a launch, the effective-access review shows OPEN.
   Saved model API hosts remain in the project policy for later launches.
+  The review and CLI preview preserve named ports on private-host entries.
+  A private-host entry without a port allows ports 443 and 80.
 - Less common human-facing grants live in one `Additional capabilities`
   screen. It shows only platform-relevant entries, never changes a preset, and
   uses the same immediate ALLOWED toggles and explicit OPEN dialogs as the main

@@ -240,6 +240,30 @@ hosts, private-host grants, proxy-only secrets, and forwarded or published
 ports. Use `--no-network` to close unrestricted access while keeping any
 filtered hosts allowed by the project policy.
 
+## Connect to a private endpoint
+
+For a self-hosted service on a custom port, include that port in the
+private-host grant. You can pass it for one run:
+
+```bash
+ai-jail --allow-private-host llm.internal.example:8000 opencode
+```
+
+To use the same grant for future OpenCode runs, add the entry under
+`[commands.opencode]` in your trusted global `config.toml`. If the key already
+exists, append the host and port to its list.
+
+```toml
+[commands.opencode]
+allow_private_hosts = ["llm.internal.example:8000"]
+```
+
+A hostname without a port allows ports 443 and 80. Naming a port allows
+only that port for the entry, including for private addresses.
+`--prompt-hosts` cannot override a missing port. If you get a 403 on Linux,
+use `--egress-log PATH` and look for `port-not-allowed` to confirm that the
+host matched and the requested port was outside the grant.
+
 ## Directory browser
 
 Choose `r` for read-only access or `w` for read/write access. The browser

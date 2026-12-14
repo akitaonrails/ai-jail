@@ -27,7 +27,7 @@
 # suppresses those defaults but keeps explicitly approved hosts reachable.
 # network = false
 # allow_hosts = ["api.anthropic.com"]
-# allow_private_hosts = []     # separate approval for named private hosts
+# allow_private_hosts = ["llm.internal.example:8000"] # omit port for 443 and 80
 # prompt_hosts = false         # Linux desktop approval for new destinations
 # forward_ports = []           # host loopback services, specified by port
 # publish_ports = []           # Linux, publish jailed ports to host loopback

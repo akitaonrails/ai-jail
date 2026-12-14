@@ -194,13 +194,16 @@ OPTIONS:
                                    implies filtered network mode; cannot combine with --network)
     --prompt-hosts / --no-prompt-hosts
                                    In filtered egress mode, ask through a desktop
-                                   notification (notify-send) before refusing a host
-                                   outside the allowlist; Allow/Deny holds for the
-                                   session, no answer refuses only that connection
-                                   (Linux only; default: off; off under --lockdown)
-    --allow-private-host <HOST>    Like --allow-host, and also permit HOST and its subdomains
-                                   to resolve to private/CGNAT addresses (repeatable; trusted
-                                   config/CLI only; loopback, link-local, and metadata stay denied)
+                                   notification (notify-send) about unlisted hosts on
+                                   ports 443 and 80. Allow/Deny holds for the session.
+                                   No answer refuses only that connection.
+                                   (Linux only, default off, off under --lockdown)
+    --allow-private-host <HOST[:PORT]>
+                                   Like --allow-host, with private, ULA, or CGNAT
+                                   addresses also allowed on the granted ports.
+                                   Omit PORT for 443 and 80. Name PORT to allow only it.
+                                   (repeatable, trusted config/CLI only)
+                                   Loopback, link-local, and metadata stay blocked.
     --forward-port <PORT>          Expose the host's 127.0.0.1:PORT on the sandbox's own
                                    loopback (repeatable; cannot combine with --network;
                                    the service behind PORT is reachable in full)
@@ -2911,7 +2914,7 @@ mod tests {
         let args = parse_test(&[
             "--allow-private-host",
             "gitlab.example.com",
-            "--allow-private-host=registry.example.com",
+            "--allow-private-host=registry.example.com:8443",
             "bash",
         ])
         .unwrap();
@@ -2919,7 +2922,7 @@ mod tests {
             args.allow_private_hosts,
             vec![
                 "gitlab.example.com".to_string(),
-                "registry.example.com".to_string()
+                "registry.example.com:8443".to_string()
             ]
         );
         assert!(parse_test(&["--allow-private-host"]).is_err());
@@ -3705,7 +3708,7 @@ mod interface_profile_tests {
     no_worktree no_mise no_toolchains no_save_config no_hide_config
     pictures browser_profile private_home no_landlock no_status_bar
     status_bar_style resize_redraw_key no_seccomp no_rlimits
-    systemd_user allow_tcp_ports allow_hosts allow_private_hosts
+    systemd_user allow_tcp_ports allow_hosts
     forward_ports publish_ports claude_dir inherit_env env_pass
     env_from_file secret_hosts trust_project_config update_check
     audit_log
@@ -3717,7 +3720,7 @@ mod interface_profile_tests {
     --no-private-home --no-lockdown --no-display --display
     --audio --no-audio --no-github --aws --no-aws --kube --no-kube
     --gcloud --no-gcloud --docker-config --no-docker-config --kvm
-    --no-kvm --prompt-hosts --no-prompt-hosts
+    --no-kvm --no-prompt-hosts
     --macos-host-ipc --no-macos-host-ipc --macos-chromium
     --no-macos-chromium --macos-trustd --no-macos-trustd
     --macos-pasteboard --no-macos-pasteboard --allow-pty
@@ -3728,7 +3731,7 @@ mod interface_profile_tests {
     --no-ssh --pictures --no-pictures --clean
     --rw-map --overlay-map --map --mask --deny-path
     --mask-except --deny-path-except --hide-dotdir --allow-tcp-port
-    --allow-private-host --systemd-user --no-systemd-user
+    --systemd-user --no-systemd-user
     --no-worktree --browser --no-browser --claude-dir --x11
     --no-x11 --host-shm --no-host-shm --terminal-passthrough
     --no-terminal-passthrough --agent-state --no-agent-state

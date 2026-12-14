@@ -47,6 +47,22 @@ verified_by = [
 guide_sections = ["One-run network override"]
 
 [[claim]]
+message_ids = []
+policy = "network.private_host_port_scope"
+config_fields = ["allow_private_hosts"]
+cli_flags = ["--allow-private-host"]
+enforced_by = [
+  "src/proxy.rs::allowlist_permits",
+  "src/proxy.rs::address_is_allowed",
+]
+verified_by = [
+  "cli::tests::parse_allow_private_host_repeatable_and_guarded",
+  "proxy::tests::private_host_grant_uses_the_explicit_port",
+  "proxy::tests::private_host_grant_is_narrow_and_keeps_sensitive_ranges_denied",
+]
+guide_sections = ["Connect to a private endpoint"]
+
+[[claim]]
 message_ids = ["AJ-ONB-001", "AJ-CHOICE-001", "AJ-GRANT-001"]
 policy = "onboarding.disclosure"
 enforced_by = [
