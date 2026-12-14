@@ -1654,15 +1654,25 @@ fn run(
     } else {
         &legacy_project
     };
-    let global_selection = if store.global.exists() {
-        config::global_config_for_command_report(
-            config_store::load_global(&store)?,
-            &cli,
-            global_command_selector,
-        )?
+    let (global_selection, linked_global_policy) = if store.has_global_file()? {
+        let (policy, source) = config_store::load_global_with_source(&store)?;
+        (
+            config::global_config_for_command_report(
+                policy,
+                &cli,
+                global_command_selector,
+            )?,
+            source,
+        )
     } else {
         // Read-only compatibility path. Writable modes migrated this above.
-        config::load_global_for_command_report(&cli, global_command_selector)?
+        (
+            config::load_global_for_command_report(
+                &cli,
+                global_command_selector,
+            )?,
+            None,
+        )
     };
     for table in &global_selection.ignored_command_tables {
         output::security_warn(&format!(
@@ -2013,6 +2023,7 @@ fn run(
     for warning in security_warnings {
         output::security_warn(&warning.text);
     }
+    config.linked_global_policy = linked_global_policy;
     // Resolve any relative paths in rw_maps/ro_maps against the user's
     // invocation cwd before they reach bwrap/landlock/seatbelt (issue
     // #54). Done here so display_status and the --init save path see

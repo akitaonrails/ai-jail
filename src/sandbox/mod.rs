@@ -508,6 +508,11 @@ pub(crate) fn effective_mask_patterns(
     {
         masks.push(store);
     }
+    if let Some(target) = &config.linked_global_policy
+        && !masks.contains(target)
+    {
+        masks.push(target.clone());
+    }
     masks
 }
 

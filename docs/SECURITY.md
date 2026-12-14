@@ -130,9 +130,19 @@ pending. `status --json` is the read-only preflight surface.
 The trusted store is `$XDG_CONFIG_HOME/ai-jail` (normally
 `~/.config/ai-jail`). Global policy is `config.toml`; per-project documents
 are under `projects/`. The store and its parents reject symlink components,
-files are owner-only, and the whole store is masked from the sandbox. A project
-document records its canonical path, separates grants from constraints, and
-keeps migration provenance. Saved directory grants also record filesystem
+files are owner-only, and the whole store is masked from the sandbox.
+The global `config.toml` file can be a symlink directly to a physical
+file. The target must be a regular file owned by the current user with
+mode `0600` and a single hard link. Keep the target outside the store,
+the launch directory, and the resolved project policy root. Its parent
+directories must belong to the current user, root, or the owner of the
+filesystem root as seen inside a user namespace.
+Group- or world-writable parents are allowed only with the sticky bit set.
+The sandbox masks the resolved target and refuses mounts that would expose
+it through a writable directory or a different path.
+
+A project document records its canonical path, separates grants from
+constraints, and keeps migration provenance. Saved directory grants record filesystem
 identity (the inode plus `statfs(2)`'s filesystem id) and fail closed if the
 target moves, disappears, or changes identity. The filesystem id is what keeps
 a grant valid across a reboot on filesystems whose `st_dev` is an anonymous

@@ -749,6 +749,25 @@ prints `Named profile: profile=NAME`. The README section
 [Named profiles](../README.md#named-profiles---profile-name) lists the merge
 order and the trust rules in full.
 
+## Manage global config with a dotfile manager
+
+1. Keep your global `config.toml` in a dotfiles directory outside the
+   projects where you run ai-jail. It must be a regular file you own with
+   mode `0600` and a single hard link.
+2. Link `~/.config/ai-jail/config.toml` directly to that file, for example
+   with GNU Stow. Keep `~/.config/ai-jail` as a real directory with mode `0700`.
+   Each parent of the linked target must be owned by you or root. In a
+   user namespace, the filesystem root's owner also qualifies. A group-
+   or world-writable parent needs the sticky bit.
+3. Run `ai-jail status` from one of your projects. If ai-jail rejects the
+   link, check the path and permission in the error. To run ai-jail from
+   the dotfiles repository itself, keep its linked global config outside
+   that repository.
+
+When ai-jail saves a global preference, it updates the linked file and
+leaves the link in place. A read-only map of the parent directory at its
+original path can still be used, with the global config file masked.
+
 ## Migration and reapproval
 
 Legacy repository `.ai-jail` files contribute restrictions only. Commands,

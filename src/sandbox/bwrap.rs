@@ -72,18 +72,24 @@ enum Mount {
 
 impl Mount {
     #[cfg(not(test))]
-    fn host_exposures(&self) -> Vec<(&Path, &Path)> {
+    fn host_exposures(&self) -> Vec<(&Path, &Path, bool)> {
         match self {
-            Mount::RoBind { src, dest }
-            | Mount::FileRoBind { src, dest }
-            | Mount::Bind { src, dest }
-            | Mount::DevBind { src, dest } => vec![(src, dest)],
+            Mount::RoBind { src, dest } | Mount::FileRoBind { src, dest } => {
+                vec![(src, dest, false)]
+            }
+            Mount::Bind { src, dest } | Mount::DevBind { src, dest } => {
+                vec![(src, dest, true)]
+            }
             Mount::Overlay {
                 lower,
                 upper,
                 work,
                 dest,
-            } => vec![(lower, dest), (upper, dest), (work, dest)],
+            } => vec![
+                (lower, dest, false),
+                (upper, dest, true),
+                (work, dest, true),
+            ],
             _ => Vec::new(),
         }
     }
@@ -245,13 +251,17 @@ struct MountSet {
 
 impl MountSet {
     #[cfg(not(test))]
-    fn validate_trusted_store_exclusion(&self) -> Result<(), String> {
+    fn validate_trusted_store_exclusion(
+        &self,
+        linked_global: Option<&Path>,
+    ) -> Result<(), String> {
         crate::config_store::validate_resolved_exposures(
             self.ordered_mounts()
                 .into_iter()
                 .flatten()
                 .flat_map(Mount::host_exposures),
             self.mask.iter().chain(self.deny.iter()).map(Mount::dest),
+            linked_global,
         )
     }
 
@@ -2459,7 +2469,9 @@ fn discover_mounts_full(
         overlay_hide: overlay_hide_v,
     };
     #[cfg(not(test))]
-    mounts.validate_trusted_store_exclusion()?;
+    mounts.validate_trusted_store_exclusion(
+        config.linked_global_policy.as_deref(),
+    )?;
     Ok(mounts)
 }
 
