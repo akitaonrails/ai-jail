@@ -942,6 +942,13 @@ Current policy lives outside the repository:
    record filesystem identity and are rechecked before launch.
 3. CLI flags have the highest authority for the current invocation.
 
+Dotfile managers such as GNU Stow can symlink the global `config.toml` file.
+The target must be a regular file you own with mode `0600` and a single
+hard link. Keep it outside the launch project and its policy root. The
+store directory and its parent directories must use real paths. See the
+[user guide](docs/USER_GUIDE.md#manage-global-config-with-a-dotfile-manager)
+for target directory permissions and how saved preferences work.
+
 Repository-local `.ai-jail` and `~/.ai-jail` files are legacy migration
 inputs. On the next writable launch, ai-jail verifies the external destination
 before deleting the old file. A legacy global file keeps its settings. A

@@ -183,6 +183,9 @@ pub struct Config {
     /// only: profiles store approvals, never wrapper invocation metadata.
     #[serde(default, skip)]
     pub runtime_harnesses: Vec<String>,
+    /// Physical target of a linked global policy, for sandbox exclusion.
+    #[serde(skip)]
+    pub(crate) linked_global_policy: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub command: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -5864,6 +5867,7 @@ no_gpu = true
     fn roundtrip_serialize_deserialize() {
         let config = Config {
             runtime_harnesses: Vec::new(),
+            linked_global_policy: None,
             command: vec!["claude".into()],
             rw_maps: vec![PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")],
             ro_maps: vec![PathBuf::from("/opt/data")],
@@ -9339,6 +9343,7 @@ hide_dotdirs = [".my_secrets"]
 
         let config = Config {
             runtime_harnesses: Vec::new(),
+            linked_global_policy: None,
             command: vec!["codex".into()],
             rw_maps: vec![PathBuf::from("/tmp/shared")],
             ro_maps: vec![],
@@ -10857,7 +10862,10 @@ mod profile_select_tests {
                     .trim_end_matches(")]")
                     .split(',')
                     .any(|attr| attr.trim() == "skip");
-            } else if let Some(rest) = line.strip_prefix("pub ") {
+            } else if let Some(rest) = line
+                .strip_prefix("pub ")
+                .or_else(|| line.strip_prefix("pub(crate) "))
+            {
                 if let Some((name, _)) = rest.split_once(':')
                     && !skipped
                 {

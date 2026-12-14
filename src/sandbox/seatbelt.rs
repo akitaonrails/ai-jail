@@ -505,9 +505,14 @@ fn generate_sbpl_profile_for_tty(
         writable_paths
             .iter()
             .chain(atomic_paths.iter())
-            .chain(resolved_read_paths.iter())
-            .map(|path| (path.as_path(), path.as_path())),
+            .map(|path| (path.as_path(), path.as_path(), true))
+            .chain(
+                resolved_read_paths
+                    .iter()
+                    .map(|path| (path.as_path(), path.as_path(), false)),
+            ),
         deny_paths.iter().map(PathBuf::as_path),
+        config.linked_global_policy.as_deref(),
     )?;
     // Read-only intents need explicit write denies: SBPL is
     // last-match-wins, so an `--map` or `--overlay-map` path inside the

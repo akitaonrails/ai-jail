@@ -313,7 +313,7 @@ fn store_has_external_policy(paths: &StorePaths) -> bool {
 pub(crate) fn load_project_strategy(
     paths: &StorePaths,
 ) -> Result<ProjectStrategy, String> {
-    if paths.global.exists() {
+    if paths.has_global_file()? {
         Ok(load_global(paths)?.project_strategy)
     } else {
         config::load_legacy_global_project_strategy()
@@ -425,18 +425,21 @@ fn reject_overlap(
 
 #[cfg_attr(test, allow(dead_code))]
 pub(crate) fn validate_resolved_exposures<'a>(
-    exposures: impl IntoIterator<Item = (&'a Path, &'a Path)>,
+    exposures: impl IntoIterator<Item = (&'a Path, &'a Path, bool)>,
     later_denies: impl IntoIterator<Item = &'a Path>,
+    linked_global: Option<&Path>,
 ) -> Result<(), String> {
     let Some(root) = trusted_store_root() else {
         return Ok(());
     };
     let root = canonical_or_absolute(&root)?;
-    let denied = later_denies
+    let denies: Vec<_> = later_denies
         .into_iter()
-        .any(|path| canonical_or_absolute(path).is_ok_and(|path| path == root));
-    for (source, destination) in exposures {
+        .filter_map(|path| canonical_or_absolute(path).ok())
+        .collect();
+    for (source, destination, writable) in exposures {
         let source = canonical_or_absolute(source)?;
+        let destination_is_physical_source = destination == source;
         let destination = canonical_or_absolute(destination)?;
         if source == root || source.starts_with(&root) {
             return Err(format!(
@@ -445,7 +448,9 @@ pub(crate) fn validate_resolved_exposures<'a>(
                 root.display()
             ));
         }
-        if root.starts_with(&source) && !(source == destination && denied) {
+        if root.starts_with(&source)
+            && !(source == destination && denies.contains(&root))
+        {
             return Err(format!(
                 "Refusing resolved host exposure {} -> {} because it contains trusted config store {} without a later mandatory deny",
                 source.display(),
@@ -453,11 +458,40 @@ pub(crate) fn validate_resolved_exposures<'a>(
                 root.display()
             ));
         }
+        if let Some(target) = linked_global
+            && target.starts_with(&source)
+            && (source == target
+                || writable
+                || !destination_is_physical_source
+                || !denies.iter().any(|deny| deny == target))
+        {
+            return Err(format!(
+                "Refusing host exposure {} -> {} because it would expose linked global config {}",
+                source.display(),
+                destination.display(),
+                target.display()
+            ));
+        }
     }
     Ok(())
 }
 
 impl StorePaths {
+    pub(crate) fn has_global_file(&self) -> Result<bool, String> {
+        if !self.available {
+            return Ok(false);
+        }
+        match fs::symlink_metadata(&self.global) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok(false)
+            }
+            Err(error) => {
+                Err(format!("Cannot stat {}: {error}", self.global.display()))
+            }
+        }
+    }
+
     pub(crate) fn discover(cwd: &Path) -> Result<Self, String> {
         let canonical_project = fs::canonicalize(cwd).map_err(|e| {
             format!("Cannot resolve project directory {}: {e}", cwd.display())
@@ -771,7 +805,10 @@ fn read_legacy_regular(path: &Path) -> Result<Option<LegacyFile>, String> {
         nix::libc::openat(
             dir.as_raw_fd(),
             name.as_ptr(),
-            nix::libc::O_RDONLY | nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC,
+            nix::libc::O_RDONLY
+                | nix::libc::O_NOFOLLOW
+                | nix::libc::O_CLOEXEC
+                | nix::libc::O_NONBLOCK,
         )
     };
     if fd < 0 {
@@ -890,22 +927,102 @@ pub(crate) fn load_project_for_status(
 }
 
 pub(crate) fn load_global(paths: &StorePaths) -> Result<GlobalConfig, String> {
-    if !validate_store_for_read(paths)? {
-        return Ok(GlobalConfig::default());
+    load_global_with_source(paths).map(|(config, _)| config)
+}
+
+/// Only the global policy's final filename can be a dotfile-manager link.
+/// Read and update the validated physical target, never the link pathname.
+fn global_policy_path(paths: &StorePaths) -> Result<PathBuf, String> {
+    let path = &paths.global;
+    let link = match fs::read_link(path) {
+        Ok(link) => link,
+        Err(error)
+            if matches!(
+                error.raw_os_error(),
+                Some(nix::libc::EINVAL | nix::libc::ENOENT)
+            ) =>
+        {
+            return Ok(path.clone());
+        }
+        Err(error) => {
+            return Err(format!("Cannot read {}: {error}", path.display()));
+        }
+    };
+    let target = fs::canonicalize(path).map_err(|error| {
+        format!(
+            "Cannot resolve global config symlink {}: {error}",
+            path.display()
+        )
+    })?;
+    if target != config::to_absolute(link, &paths.root) {
+        return Err(format!(
+            "Global config symlink {} must point directly to a physical file",
+            path.display()
+        ));
     }
-    let Some(raw) = read_trusted_regular(&paths.global)? else {
-        return Ok(GlobalConfig::default());
+    if target.starts_with(&paths.canonical_project)
+        || target.starts_with(&paths.policy_root)
+        || target.starts_with(&paths.root)
+    {
+        return Err(format!(
+            "Global config symlink target {} must be outside the project, policy checkout, and trusted store",
+            target.display()
+        ));
+    }
+    let uid = unsafe { nix::libc::geteuid() };
+    let parents: Vec<_> = target.ancestors().skip(1).collect();
+    for parent in parents.into_iter().rev() {
+        let meta = fs::symlink_metadata(parent).map_err(|error| {
+            format!("Cannot stat {}: {error}", parent.display())
+        })?;
+        if !meta.is_dir()
+            || (meta.uid() != 0 && meta.uid() != uid)
+            || (meta.mode() & 0o022 != 0 && meta.mode() & 0o1000 == 0)
+        {
+            return Err(format!(
+                "Unsafe parent directory {} for linked global config",
+                parent.display()
+            ));
+        }
+    }
+    Ok(target)
+}
+
+fn read_global_policy(
+    paths: &StorePaths,
+    path: &Path,
+) -> Result<Option<Vec<u8>>, String> {
+    let raw = read_trusted_regular(path)?;
+    if raw.is_none() && path != paths.global {
+        return Err(format!(
+            "Global config symlink target {} disappeared",
+            path.display()
+        ));
+    }
+    Ok(raw)
+}
+
+pub(crate) fn load_global_with_source(
+    paths: &StorePaths,
+) -> Result<(GlobalConfig, Option<PathBuf>), String> {
+    if !validate_store_for_read(paths)? {
+        return Ok((GlobalConfig::default(), None));
+    }
+    let path = global_policy_path(paths)?;
+    let Some(raw) = read_global_policy(paths, &path)? else {
+        return Ok((GlobalConfig::default(), None));
     };
     let text = std::str::from_utf8(&raw).map_err(|e| {
         format!("Failed to parse {}: {e}", paths.global.display())
     })?;
-    config::parse_global_toml(text).map_err(|e| {
+    let config = config::parse_global_toml(text).map_err(|e| {
         format!(
             "Failed to parse {}: {}",
             paths.global.display(),
             config::redact_env_assignments(&e)
         )
-    })
+    })?;
+    Ok((config, (path != paths.global).then_some(path)))
 }
 
 pub(crate) fn migrate(
@@ -1012,11 +1129,11 @@ fn migrate_global(
     let prior_digest_matches =
         read_global_provenance(&paths.global_provenance)?
             .is_some_and(|provenance| provenance.source_digest == digest);
-    if paths.global.exists() {
-        let existing =
-            read_trusted_regular(&paths.global)?.ok_or_else(|| {
-                "Global config disappeared during migration".to_string()
-            })?;
+    if paths.has_global_file()? {
+        let path = global_policy_path(paths)?;
+        let existing = read_global_policy(paths, &path)?.ok_or_else(|| {
+            "Global config disappeared during migration".to_string()
+        })?;
         if existing != raw && !prior_digest_matches {
             return Err(format!(
                 "Conflicting global configs at {} and {}; neither was removed",
@@ -2194,7 +2311,8 @@ pub(crate) fn save_global_preferences(
     status_bar_style: Option<&str>,
 ) -> Result<(), String> {
     let _lock = paths.prepare()?;
-    let raw = read_trusted_regular(&paths.global)?.unwrap_or_default();
+    let path = global_policy_path(paths)?;
+    let raw = read_global_policy(paths, &path)?.unwrap_or_default();
     let text = std::str::from_utf8(&raw).map_err(|e| {
         format!("Failed to parse {}: {e}", paths.global.display())
     })?;
@@ -2222,7 +2340,7 @@ pub(crate) fn save_global_preferences(
     if !encoded.same_policy(&expected) {
         return Err(format!("Cannot preserve {}", paths.global.display()));
     }
-    durable_write(&paths.global, body.as_bytes())?;
+    durable_write(&path, body.as_bytes())?;
     let checked = load_global(paths)?;
     if !checked.same_policy(&expected) {
         return Err(format!("Failed to verify {}", paths.global.display()));
@@ -3955,6 +4073,27 @@ mod tests {
     fn external_policy_check_fails_closed_on_missing_project() {
         let f = repo_root_fixture("cs-external-policy-missing");
         assert!(project_has_external_policy(&f.fixture.root.join("gone")));
+    }
+
+    #[test]
+    fn linked_global_config_cannot_live_in_resolved_policy_checkout() {
+        let f = repo_root_fixture("cs-linked-global-policy-root");
+        let worktree =
+            store_paths_at(&f.fixture.project_dir, &f.store, &f.home)
+                .with_project_strategy(ProjectStrategy::RepoRoot)
+                .unwrap();
+        assert_eq!(worktree.policy_root(), f.main);
+        let _lock = worktree.prepare().unwrap();
+        let target = f.main.join("dotfiles.toml");
+        fs::write(&target, "project_strategy = \"repo-root\"\n").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600))
+            .unwrap();
+        std::os::unix::fs::symlink(&target, &worktree.global).unwrap();
+        assert!(
+            load_global(&worktree)
+                .unwrap_err()
+                .contains("outside the project, policy checkout")
+        );
     }
 
     #[test]
