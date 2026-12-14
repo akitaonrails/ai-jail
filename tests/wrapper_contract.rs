@@ -94,6 +94,28 @@ fn capabilities_are_machine_readable_and_versioned() {
 }
 
 #[test]
+fn capabilities_advertise_harness_inventory_without_project_state() {
+    let tree = Tree::new("capabilities-harnesses");
+    let output = tree.run(&["capabilities", "--json"]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let value: serde_json::Value =
+        serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["schema_version"], 1);
+    let harnesses = value["harnesses"].as_array().unwrap();
+    let agy = harnesses
+        .iter()
+        .find(|entry| entry["name"] == "antigravity")
+        .expect("antigravity advertised");
+    assert_eq!(
+        agy["aliases"],
+        serde_json::json!(["agy", "antigravity-cli"])
+    );
+    assert!(harnesses.iter().any(|entry| entry["name"] == "claude"));
+    assert_eq!(value["harness_name_prefixes"], serde_json::json!(["kimi"]));
+}
+
+#[test]
 fn status_reports_pending_requests_without_prompting() {
     let tree = Tree::new("status");
     let output = tree.run(&[

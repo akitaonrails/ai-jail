@@ -266,7 +266,8 @@ const KNOWN_API_AGENTS: &[&str] = &[
 ];
 
 pub(crate) fn is_known_api_agent(name: &str) -> bool {
-    KNOWN_API_AGENTS.contains(&name) || name.starts_with("kimi")
+    KNOWN_API_AGENTS.contains(&name)
+        || HARNESS_NAME_PREFIXES.iter().any(|p| name.starts_with(p))
 }
 
 pub(crate) fn normalize_harness_name(value: &str) -> Option<&str> {
@@ -410,16 +411,40 @@ pub(crate) fn executable_candidates(command: &[String]) -> Vec<&str> {
     candidates
 }
 
-fn canonical_harness_name(value: &str) -> Option<&'static str> {
-    match value {
-        "claude" | "claude-code" => Some("claude"),
-        "codex" => Some("codex"),
-        "opencode" | "open-code" => Some("opencode"),
-        "pi" => Some("pi"),
-        "omp" | "oh-my-pi" => Some("omp"),
-        "agy" | "antigravity" | "antigravity-cli" => Some("antigravity"),
-        _ => None,
+/// Single source of truth for managed harness names: canonical name and the
+/// aliases that normalize to it. `capabilities --json` advertises this table.
+pub(crate) const HARNESS_ALIASES: &[(&str, &[&str])] = &[
+    ("claude", &["claude-code"]),
+    ("codex", &[]),
+    ("opencode", &["open-code"]),
+    ("pi", &[]),
+    ("omp", &["oh-my-pi"]),
+    ("antigravity", &["agy", "antigravity-cli"]),
+];
+
+/// Open-ended name prefixes recognized as API agents (not managed harnesses).
+pub(crate) const HARNESS_NAME_PREFIXES: &[&str] = &["kimi"];
+
+/// Every name `--harness` accepts verbatim as its own canonical name:
+/// managed harnesses first, then the remaining known API agents.
+pub(crate) fn harness_inventory() -> Vec<(&'static str, Vec<&'static str>)> {
+    let mut out: Vec<(&'static str, Vec<&'static str>)> = HARNESS_ALIASES
+        .iter()
+        .map(|(name, aliases)| (*name, aliases.to_vec()))
+        .collect();
+    for name in KNOWN_API_AGENTS {
+        if canonical_harness_name(name).is_none() {
+            out.push((name, Vec::new()));
+        }
     }
+    out
+}
+
+fn canonical_harness_name(value: &str) -> Option<&'static str> {
+    HARNESS_ALIASES
+        .iter()
+        .find(|(name, aliases)| *name == value || aliases.contains(&value))
+        .map(|(name, _)| *name)
 }
 
 #[cfg(test)]
@@ -921,5 +946,33 @@ mod tests {
             executable_candidates(&explicit),
             vec!["ai-memory", "/home/u/bin/custom-agy"]
         );
+    }
+
+    #[test]
+    fn advertised_harness_inventory_resolves_to_canonical_names() {
+        for (name, aliases) in harness_inventory() {
+            assert_eq!(normalize_harness_name(name), Some(name), "{name}");
+            for alias in aliases {
+                assert_eq!(
+                    normalize_harness_name(alias),
+                    Some(name),
+                    "alias {alias}"
+                );
+            }
+        }
+        for p in HARNESS_NAME_PREFIXES {
+            let suffixed = format!("{p}-code");
+            assert_eq!(normalize_harness_name(p), Some(*p));
+            assert_eq!(
+                normalize_harness_name(&suffixed),
+                Some(suffixed.as_str())
+            );
+        }
+        for (name, aliases) in HARNESS_ALIASES {
+            assert_eq!(canonical_harness_name(name), Some(*name));
+            for alias in *aliases {
+                assert_eq!(canonical_harness_name(alias), Some(*name));
+            }
+        }
     }
 }

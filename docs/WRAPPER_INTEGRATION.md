@@ -27,9 +27,25 @@ $ ai-jail capabilities --json
     "required_grant": 3,
     "blocked": 4,
     "backend_unavailable": 5
-  }
+  },
+  "harnesses": [
+    { "name": "claude", "aliases": ["claude-code"] },
+    { "name": "antigravity", "aliases": ["agy", "antigravity-cli"] }
+  ],
+  "harness_name_prefixes": ["kimi"]
 }
 ```
+
+`harnesses` and `harness_name_prefixes` were added without a schema bump;
+clients must treat their absence on older installations as unknown (the list
+above is abridged). Each entry is a name `--harness` accepts and resolves: the
+canonical `name` plus the `aliases` that normalize to it. Known API agents
+without aliases appear with an empty `aliases` list. Open-ended names matching
+a `harness_name_prefixes` entry (`kimi`, e.g. `kimi-code`) are accepted
+verbatim as their own name; they are recognized API agents, not managed
+harnesses with canonical aliases, so they are not listed individually. The
+inventory reports recognition only and needs no project policy or onboarding;
+readiness and grants come from `status --json`.
 
 ## Security invariants
 
