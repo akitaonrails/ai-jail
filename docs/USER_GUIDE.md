@@ -756,8 +756,9 @@ order and the trust rules in full.
    mode `0600` and a single hard link.
 2. Link `~/.config/ai-jail/config.toml` directly to that file, for example
    with GNU Stow. Keep `~/.config/ai-jail` as a real directory with mode `0700`.
-   Each parent of the linked target must be owned by you or root. A
-   group- or world-writable parent also needs the sticky bit.
+   Each parent of the linked target must be owned by you or root. In a
+   user namespace, the filesystem root's owner also qualifies. A group-
+   or world-writable parent needs the sticky bit.
 3. Run `ai-jail status` from one of your projects. If ai-jail rejects the
    link, check the path and permission in the error. To run ai-jail from
    the dotfiles repository itself, keep its linked global config outside

@@ -970,13 +970,18 @@ fn global_policy_path(paths: &StorePaths) -> Result<PathBuf, String> {
         ));
     }
     let uid = unsafe { nix::libc::geteuid() };
+    // A build sandbox can present the filesystem root's owner under a
+    // different UID. That owner already controls this path hierarchy.
+    let root_uid = fs::symlink_metadata("/")
+        .map_err(|error| format!("Cannot stat /: {error}"))?
+        .uid();
     let parents: Vec<_> = target.ancestors().skip(1).collect();
     for parent in parents.into_iter().rev() {
         let meta = fs::symlink_metadata(parent).map_err(|error| {
             format!("Cannot stat {}: {error}", parent.display())
         })?;
         if !meta.is_dir()
-            || (meta.uid() != 0 && meta.uid() != uid)
+            || (meta.uid() != 0 && meta.uid() != uid && meta.uid() != root_uid)
             || (meta.mode() & 0o022 != 0 && meta.mode() & 0o1000 == 0)
         {
             return Err(format!(

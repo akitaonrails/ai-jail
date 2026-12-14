@@ -135,7 +135,8 @@ The global `config.toml` file can be a symlink directly to a physical
 file. The target must be a regular file owned by the current user with
 mode `0600` and a single hard link. Keep the target outside the store,
 the launch directory, and the resolved project policy root. Its parent
-directories must belong to the current user or root.
+directories must belong to the current user, root, or the owner of the
+filesystem root as seen inside a user namespace.
 Group- or world-writable parents are allowed only with the sticky bit set.
 The sandbox masks the resolved target and refuses mounts that would expose
 it through a writable directory or a different path.
