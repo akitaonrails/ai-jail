@@ -73,6 +73,17 @@ pub(crate) struct Capabilities {
     request_kinds: &'static [&'static str],
     features: Features,
     exit_codes: ExitCodes,
+    /// Names `--harness` recognizes. Absent on older versions (unknown).
+    /// Recognition only: readiness and grants come from `status --json`.
+    harnesses: Vec<HarnessEntry>,
+    /// Open-ended prefixes (`kimi*`) also accepted by `--harness` as-is.
+    harness_name_prefixes: &'static [&'static str],
+}
+
+#[derive(Serialize)]
+struct HarnessEntry {
+    name: &'static str,
+    aliases: Vec<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -183,6 +194,11 @@ impl Capabilities {
                 blocked: EXIT_BLOCKED,
                 backend_unavailable: EXIT_BACKEND_UNAVAILABLE,
             },
+            harnesses: crate::command::harness_inventory()
+                .into_iter()
+                .map(|(name, aliases)| HarnessEntry { name, aliases })
+                .collect(),
+            harness_name_prefixes: crate::command::HARNESS_NAME_PREFIXES,
         }
     }
 }
@@ -669,10 +685,29 @@ mod tests {
     }
 
     #[test]
+    fn capabilities_json_lists_harness_inventory() {
+        let json = serde_json::to_value(Capabilities::current()).unwrap();
+        let list = json["harnesses"].as_array().unwrap();
+        let expected: Vec<_> = crate::command::harness_inventory()
+            .into_iter()
+            .map(|(name, aliases)| {
+                serde_json::json!({"name": name, "aliases": aliases})
+            })
+            .collect();
+        assert_eq!(list, &expected);
+        assert_eq!(
+            json["harness_name_prefixes"],
+            serde_json::json!(crate::command::HARNESS_NAME_PREFIXES)
+        );
+        assert_eq!(json["schema_version"], SCHEMA_VERSION);
+    }
+
+    #[test]
     fn documentation_tracks_the_v1_machine_contract() {
         let guide = include_str!("../docs/WRAPPER_INTEGRATION.md");
         for required in [
             "ai-jail capabilities --json",
+            "harness_name_prefixes",
             "--harness",
             "--request-file",
             "status --json",
