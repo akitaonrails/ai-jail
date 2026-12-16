@@ -1101,11 +1101,23 @@ ai-jail [OPTIONS] [--] [COMMAND [ARGS...]]
 --docker / --no-docker          Docker/Podman daemon socket (daemon-owner authority; off by default)
 --systemd-user / --no-systemd-user  host user manager access (off by default)
 --ssh / --no-ssh                OPEN: full ~/.ssh and ambient-agent sharing (off by default)
---claude-dir PATH               explicit Claude state directory
+--claude-dir PATH               explicit Claude state directory (sets CLAUDE_CONFIG_DIR;
+                                per Claude Code's 2.1.347 changelog it then skips
+                                ~/.claude/CLAUDE.md and ~/.claude/rules, see below)
 --browser[=hard|soft]           isolated browser profile (needs --network --display)
 --dry-run                       print the backend invocation
 --init                          write configuration and exit
 ```
+
+`--claude-dir` / `claude_dir` sets `CLAUDE_CONFIG_DIR`. Per Claude Code's
+2.1.347 changelog, Claude Code then no longer loads `~/.claude/CLAUDE.md` or
+`~/.claude/rules`. Workaround: add `@~/.claude/CLAUDE.md` to
+`<PATH>/CLAUDE.md` (or symlink it to that file) and link `<PATH>/rules` to
+`~/.claude/rules`. `~/.claude` may not be visible inside
+the jail (for example with `--private-home` or without `--agent-state`); the
+import then needs `--map ~/.claude` or a copy. At launch, for Claude, ai-jail warns on stderr when
+the host has `~/.claude/CLAUDE.md` and `<PATH>/CLAUDE.md` neither links nor
+imports it (a line-based heuristic).
 
 Linked worktrees are opt-in. When requested, ai-jail validates gitfile and
 common-directory metadata and mounts the common metadata read-only. Kimi and

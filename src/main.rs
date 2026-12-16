@@ -523,6 +523,62 @@ fn audit_home() -> Option<std::path::PathBuf> {
         .map(std::path::PathBuf::from)
 }
 
+/// Per Claude Code's 2.1.347 changelog, setting `CLAUDE_CONFIG_DIR` stops it
+/// loading `~/.claude/CLAUDE.md` and `~/.claude/rules`. Returns a warning when
+/// the host has a global `CLAUDE.md` that `claude_dir` neither is, links to,
+/// nor imports.
+///
+/// The import check is a line-based heuristic: it does not parse Markdown, so
+/// an `@~/.claude/CLAUDE.md` inside a comment or fenced block still counts.
+fn claude_dir_instructions_warning(
+    home: &std::path::Path,
+    claude_dir: &std::path::Path,
+) -> Option<String> {
+    let host_dir = home.join(".claude");
+    let host_file = host_dir.join("CLAUDE.md");
+    if !host_file.is_file() {
+        return None;
+    }
+    let same = |a: &std::path::Path, b: &std::path::Path| {
+        a == b
+            || matches!(
+                (a.canonicalize(), b.canonicalize()),
+                (Ok(x), Ok(y)) if x == y
+            )
+    };
+    let custom_file = claude_dir.join("CLAUDE.md");
+    if same(&host_dir, claude_dir) || same(&host_file, &custom_file) {
+        return None;
+    }
+    let host_abs = host_file.to_string_lossy().into_owned();
+    let imported = std::fs::read_to_string(&custom_file)
+        .map(|text| {
+            text.lines().any(|line| {
+                line.contains("@~/.claude/CLAUDE.md")
+                    || line.contains(&host_abs)
+            })
+        })
+        .unwrap_or(false);
+    if imported {
+        return None;
+    }
+    let rules = if host_dir.join("rules").exists() {
+        format!(
+            " and link {} to ~/.claude/rules",
+            claude_dir.join("rules").display()
+        )
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "--claude-dir sets CLAUDE_CONFIG_DIR; per Claude Code's 2.1.347 \
+         changelog it then skips {}. Add `@~/.claude/CLAUDE.md` to {}{}",
+        host_file.display(),
+        custom_file.display(),
+        rules,
+    ))
+}
+
 fn run_audit_verify(cli: &cli::CliArgs) -> Result<i32, String> {
     let home = audit_home().ok_or("HOME is not set or empty")?;
     let path = home.join(".local/share/ai-jail/history.jsonl");
@@ -2201,6 +2257,13 @@ fn run(
     {
         output::warn(hint);
     }
+    if launch_runner.config().has_harness("claude")
+        && let (Some(dir), Some(home)) =
+            (launch_runner.config().claude_dir.as_deref(), audit_home())
+        && let Some(warning) = claude_dir_instructions_warning(&home, dir)
+    {
+        output::warn(&warning);
+    }
     validate_egress_log(
         cli.egress_log.as_deref(),
         launch_runner.config().network_mode(),
@@ -2876,15 +2939,15 @@ mod tests {
     use super::{
         LaunchRunner, apply_browser_profile, browser_display_hint,
         build_noninteractive_onboarding_effective, build_onboarding_effective,
-        command_is_browser, command_needs_direct_tty,
-        default_agent_api_egress_applies, default_registry_egress_applies,
-        default_resize_redraw_key, error_exit_code,
-        exec_requires_terminal_passthrough, finalize_launch_config,
-        internal_mode_inherits_quiet, materialize_approved_env_names,
-        policy_provenance, prune_missing_path_entries, pty_proxy_active,
-        resolve_browser_profile, running_inside_multiplexer,
-        should_auto_save_project_config, should_check_update,
-        should_save_global_preferences,
+        claude_dir_instructions_warning, command_is_browser,
+        command_needs_direct_tty, default_agent_api_egress_applies,
+        default_registry_egress_applies, default_resize_redraw_key,
+        error_exit_code, exec_requires_terminal_passthrough,
+        finalize_launch_config, internal_mode_inherits_quiet,
+        materialize_approved_env_names, policy_provenance,
+        prune_missing_path_entries, pty_proxy_active, resolve_browser_profile,
+        running_inside_multiplexer, should_auto_save_project_config,
+        should_check_update, should_save_global_preferences,
         untrusted_project_command_carries_credentials, validate_egress_log_on,
         validate_network_flags, validate_write_flags,
     };
@@ -2893,6 +2956,56 @@ mod tests {
     use crate::onboarding::Selection;
     use crate::test_utils::{ENV_LOCK, EnvVarGuard};
     use std::path::Path;
+
+    #[test]
+    fn claude_dir_warning_cases() {
+        use std::fs;
+        let root = std::env::temp_dir()
+            .join(format!("aij-claude-dir-warn-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let custom = root.join("custom");
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        fs::create_dir_all(&custom).unwrap();
+        let w = |d: &Path| claude_dir_instructions_warning(&home, d);
+
+        // host file missing
+        assert!(w(&custom).is_none());
+        fs::write(home.join(".claude/CLAUDE.md"), "x").unwrap();
+        // claude dir is the host dir
+        assert!(w(&home.join(".claude")).is_none());
+        // custom dir without CLAUDE.md; no rules dir, so no rules advice
+        let msg = w(&custom).unwrap();
+        assert!(!msg.contains("rules"), "{msg}");
+        fs::create_dir_all(home.join(".claude/rules")).unwrap();
+        assert!(w(&custom).unwrap().contains("rules"));
+        // custom CLAUDE.md without import
+        fs::write(custom.join("CLAUDE.md"), "hello\n").unwrap();
+        assert!(w(&custom).is_some());
+        // tilde import
+        fs::write(custom.join("CLAUDE.md"), "a\n@~/.claude/CLAUDE.md\n")
+            .unwrap();
+        assert!(w(&custom).is_none());
+        // absolute import
+        let abs = home.join(".claude/CLAUDE.md");
+        fs::write(custom.join("CLAUDE.md"), format!("@{}\n", abs.display()))
+            .unwrap();
+        assert!(w(&custom).is_none());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            // CLAUDE.md symlinked to the host file
+            fs::remove_file(custom.join("CLAUDE.md")).unwrap();
+            symlink(&abs, custom.join("CLAUDE.md")).unwrap();
+            assert!(w(&custom).is_none());
+            // claude_dir symlinked to the host dir
+            let link = root.join("link");
+            symlink(home.join(".claude"), &link).unwrap();
+            assert!(w(&link).is_none());
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn egress_log_is_refused_off_linux_even_with_filtered_egress() {
