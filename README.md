@@ -1113,11 +1113,12 @@ ai-jail [OPTIONS] [--] [COMMAND [ARGS...]]
 2.1.347 changelog, Claude Code then no longer loads `~/.claude/CLAUDE.md` or
 `~/.claude/rules`. Workaround: add `@~/.claude/CLAUDE.md` to
 `<PATH>/CLAUDE.md` (or symlink it to that file) and link `<PATH>/rules` to
-`~/.claude/rules`. `~/.claude` may not be visible inside
-the jail (for example with `--private-home` or without `--agent-state`); the
-import then needs `--map ~/.claude` or a copy. At launch, for Claude, ai-jail warns on stderr when
-the host has `~/.claude/CLAUDE.md` and `<PATH>/CLAUDE.md` neither links nor
-imports it (a line-based heuristic).
+`~/.claude/rules`. `~/.claude` may not be visible inside the jail (for
+example under private home without agent state); map only what the import
+needs, `--map ~/.claude/CLAUDE.md --map ~/.claude/rules`, never the whole
+`~/.claude`, which holds the host's credentials. When launching Claude with
+`--claude-dir`, ai-jail warns on stderr if the host has `~/.claude/CLAUDE.md`
+and `<PATH>/CLAUDE.md` neither links nor imports it (a line-based heuristic).
 
 Linked worktrees are opt-in. When requested, ai-jail validates gitfile and
 common-directory metadata and mounts the common metadata read-only. Kimi and

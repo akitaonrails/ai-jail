@@ -809,15 +809,17 @@ repository file does not override an existing external project profile.
 ## Custom Claude config directory
 
 `--claude-dir PATH` (or `claude_dir`) sets `CLAUDE_CONFIG_DIR`. It is an
-advanced, CLI-only option; the final effective-access review still lists the
-writable directory. Per Claude Code's 2.1.347 changelog, Claude Code then no
+advanced CLI/config-only option; the final effective-access review lists it
+as `claude-dir PATH`. Per Claude Code's 2.1.347 changelog, Claude Code then no
 longer loads `~/.claude/CLAUDE.md` or `~/.claude/rules`. Add
 `@~/.claude/CLAUDE.md` to `PATH/CLAUDE.md` (or symlink it to that file) and
-link `PATH/rules` to `~/.claude/rules`. `~/.claude` may not be
-visible inside the jail (for example with a private home and no agent state);
-make the target readable with `--map ~/.claude` or copy it. When launching Claude, ai-jail warns on
-stderr if the host has `~/.claude/CLAUDE.md` and `PATH/CLAUDE.md` neither
-links nor imports it. The check is a line-based heuristic.
+link `PATH/rules` to `~/.claude/rules`. `~/.claude` may not be visible inside
+the jail (for example under private home without agent state); map only what
+the import needs, `--map ~/.claude/CLAUDE.md --map ~/.claude/rules`, never the
+whole `~/.claude`, which holds the host's credentials. When launching Claude,
+ai-jail warns on stderr if the host has `~/.claude/CLAUDE.md` and
+`PATH/CLAUDE.md` neither links nor imports it. The check is a line-based
+heuristic.
 
 ## Documentation drift controls
 
