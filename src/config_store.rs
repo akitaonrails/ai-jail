@@ -393,15 +393,21 @@ fn validate_project_dir_with(
     Ok(())
 }
 
+/// Resolve `path` the way the sandbox backends resolve a rule: a missing
+/// tail is re-attached to its deepest existing (canonical) ancestor, so a
+/// not-yet-created exposure under a symlink into the trusted store is
+/// compared against the store's real path, not the symlink's spelling.
 fn canonical_or_absolute(path: &Path) -> Result<PathBuf, String> {
     if path.exists() {
         fs::canonicalize(path)
             .map_err(|e| format!("Cannot resolve {}: {e}", path.display()))
     } else if path.is_absolute() {
-        Ok(path.to_path_buf())
+        Ok(crate::sandbox::canonicalize_existing_prefix(path))
     } else {
         std::env::current_dir()
-            .map(|cwd| cwd.join(path))
+            .map(|cwd| {
+                crate::sandbox::canonicalize_existing_prefix(&cwd.join(path))
+            })
             .map_err(|e| format!("Cannot resolve {}: {e}", path.display()))
     }
 }
@@ -2531,6 +2537,46 @@ fn sync_file(file: &File) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_exposure_under_symlink_into_store_is_refused() {
+        // A not-yet-created map (#208/#297) under a symlink into the
+        // trusted store must be refused like an existing one: Seatbelt
+        // resolves the existing prefix, so the guard must too.
+        use crate::test_utils::{ENV_LOCK, EnvVarGuard};
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = canonical_temp_dir()
+            .join(format!("ai-jail-store-symlink-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let xdg = root.join("xdg");
+        let store = xdg.join("ai-jail");
+        fs::create_dir_all(store.join("projects")).unwrap();
+        let _xdg = EnvVarGuard::set("XDG_CONFIG_HOME", &xdg);
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&store, &link).unwrap();
+
+        let sneaky = link.join("projects/other.toml");
+        assert!(!sneaky.exists());
+        let err = validate_resolved_exposures(
+            [(sneaky.as_path(), sneaky.as_path(), true)],
+            [],
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("trusted config store"), "{err}");
+
+        // Control: a missing path outside the store stays allowed.
+        let outside = root.join("elsewhere/new.lock");
+        assert_eq!(
+            validate_resolved_exposures(
+                [(outside.as_path(), outside.as_path(), true)],
+                [],
+                None,
+            ),
+            Ok(())
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
 
     fn canonical_temp_dir() -> PathBuf {
         fs::canonicalize(std::env::temp_dir()).unwrap()
