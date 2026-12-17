@@ -451,13 +451,17 @@ impl<'a> IoLoop<'a> {
         }
 
         // Forward CSI control/query sequences that vt100 silently
-        // drops (kitty keyboard protocol, Device Attributes, XTVERSION
-        // capability queries). Only needed on alt screen paths — the
-        // primary screen uses raw pass-through anyway.
-        if (now_alt || now_alt != self.was_alt_screen)
-            && self.terminal_passthrough
-        {
-            forward_terminal_queries(self.stdout, buf);
+        // drops on alt screen paths, where the chunk is re-rendered
+        // instead of passed through. Queries and the kitty keyboard
+        // protocol need passthrough; xterm key-modifier resources
+        // (modifyOtherKeys) carry no reply and the primary filter keeps
+        // them, so they are forwarded either way (#301).
+        if now_alt || now_alt != self.was_alt_screen {
+            let passthrough = self.terminal_passthrough;
+            forward_csi_matching(self.stdout, buf, |b, prefix| {
+                (passthrough && csi_final_forwardable(b, prefix))
+                    || csi_sets_key_modifiers(b, prefix)
+            });
         }
 
         // vt100 drops OSC strings and unrecognized CSI modes on the alt
@@ -807,6 +811,16 @@ fn csi_final_forwardable(final_b: u8, prefix: Option<u8>) -> bool {
     }
 }
 
+/// xterm XTMODKEYS: `CSI > Pp ; Pv m` sets a key-modifier resource such
+/// as modifyOtherKeys (`CSI > 4 ; 2 m`), and `CSI > Pp m` resets it. The
+/// `>` prefix tells it apart from SGR. It only sets a mode and draws no
+/// reply. vt100 swallows it on the alt screen, so a child that enables
+/// modifyOtherKeys and then resets it there would leave the host terminal
+/// sending extended key encodings (`;5;100~` for Ctrl+D) after exit.
+fn csi_sets_key_modifiers(final_b: u8, prefix: Option<u8>) -> bool {
+    final_b == b'm' && prefix == Some(b'>')
+}
+
 /// Parser state for a `CSI 6 n` cursor-position request in child output.
 ///
 /// Drawing commands stay inside vt100. This only notices the request so
@@ -975,13 +989,18 @@ fn host_answers_cursor_request(
 
 /// Scan child output for CSI control/query sequences that vt100 does
 /// not re-emit through `state_diff()` / `state_formatted()` and forward
-/// them verbatim to the real terminal. Covers the kitty keyboard
-/// protocol and terminal capability queries (Device Attributes,
-/// XTVERSION). See [`csi_final_forwardable`] for the exact set.
+/// the complete 7-bit ones whose final byte and private prefix satisfy
+/// `forward` verbatim to the real terminal: the kitty keyboard protocol
+/// and capability queries ([`csi_final_forwardable`]) and xterm
+/// key-modifier resources ([`csi_sets_key_modifiers`]).
 ///
 /// Only needed on the alt screen — the primary screen uses raw
-/// pass-through, which carries these natively.
-fn forward_terminal_queries(fd: i32, data: &[u8]) {
+/// pass-through or the primary filter, which carry these natively.
+fn forward_csi_matching(
+    fd: i32,
+    data: &[u8],
+    forward: impl Fn(u8, Option<u8>) -> bool,
+) {
     // Tiny state machine:  0=ground  1=ESC  2=CSI-start  3=params
     let mut st: u8 = 0;
     let mut start: usize = 0;
@@ -1008,7 +1027,7 @@ fn forward_terminal_queries(fd: i32, data: &[u8]) {
                     prefix = Some(b);
                     st = 3;
                 } else if (0x40..=0x7e).contains(&b) {
-                    if csi_final_forwardable(b, prefix) {
+                    if forward(b, prefix) {
                         write_all_raw(fd, &data[start..=i]);
                     }
                     st = 0;
@@ -1019,7 +1038,7 @@ fn forward_terminal_queries(fd: i32, data: &[u8]) {
             3 => {
                 if (0x40..=0x7e).contains(&b) {
                     // Final byte
-                    if csi_final_forwardable(b, prefix) {
+                    if forward(b, prefix) {
                         write_all_raw(fd, &data[start..=i]);
                     }
                     st = 0;
@@ -1738,7 +1757,7 @@ enum OscState {
 ///
 /// State persists across reads on purpose: a base64 OSC 52 selection
 /// can easily exceed a single 8 KiB read, so a stateless per-read scan
-/// (like [`forward_terminal_queries`]) would miss split sequences.
+/// (like [`forward_csi_matching`]) would miss split sequences.
 ///
 /// Without `--terminal-passthrough` window titles are rebuilt by
 /// [`OscForwarder::sanitized_title`]. `--terminal-appearance` additionally
@@ -2512,12 +2531,12 @@ mod tests {
     }
 
     use super::ends_at_ground_state;
-    use super::forward_terminal_queries;
+    use super::{csi_final_forwardable, forward_csi_matching};
     use std::os::unix::io::AsRawFd;
 
     fn capture_kbd_forward(data: &[u8]) -> Vec<u8> {
         let (r, w) = nix::unistd::pipe().unwrap();
-        forward_terminal_queries(w.as_raw_fd(), data);
+        forward_csi_matching(w.as_raw_fd(), data, csi_final_forwardable);
         drop(w);
         let mut out = vec![0u8; 256];
         let n = nix::unistd::read(r.as_raw_fd(), &mut out).unwrap_or(0);
@@ -2528,7 +2547,7 @@ mod tests {
     fn capture_kbd_forward_enabled(data: &[u8], enabled: bool) -> Vec<u8> {
         let (r, w) = nix::unistd::pipe().unwrap();
         if enabled {
-            forward_terminal_queries(w.as_raw_fd(), data);
+            forward_csi_matching(w.as_raw_fd(), data, csi_final_forwardable);
         }
         drop(w);
         let mut out = vec![0u8; 256];
@@ -2872,6 +2891,55 @@ mod tests {
 
     fn rendered_output(passthrough: bool, chunk: &[u8]) -> Vec<u8> {
         rendered_appearance(passthrough, false, &[chunk])
+    }
+
+    fn count(haystack: &[u8], needle: &[u8]) -> usize {
+        haystack
+            .windows(needle.len())
+            .filter(|w| *w == needle)
+            .count()
+    }
+
+    #[test]
+    fn modify_other_keys_reset_on_the_alt_screen_reaches_the_terminal() {
+        // #301: Claude Code enables modifyOtherKeys on the primary screen
+        // and resets it on the alt screen. The reset must reach the host
+        // with or without passthrough, or tmux stays in `Ext 2`.
+        for passthrough in [false, true] {
+            let out = rendered_appearance(
+                passthrough,
+                false,
+                &[b"\x1b[>4;2m", b"\x1b[?1049h", b"\x1b[>4m", b"\x1b[?1049l"],
+            );
+            assert_eq!(count(&out, b"\x1b[>4;2m"), 1, "{out:?}");
+            assert_eq!(count(&out, b"\x1b[>4m"), 1, "{out:?}");
+            let set = out.windows(7).position(|w| w == b"\x1b[>4;2m");
+            let reset = out.windows(5).position(|w| w == b"\x1b[>4m");
+            assert!(set < reset, "reset must follow the set: {out:?}");
+        }
+        // The same reset inside the chunk that leaves the alt screen.
+        let out = rendered_appearance(
+            false,
+            false,
+            &[b"\x1b[?1049h\x1b[>4;2m", b"\x1b[>4m\x1b[?1049l"],
+        );
+        assert_eq!(count(&out, b"\x1b[>4;2m"), 1, "{out:?}");
+        assert_eq!(count(&out, b"\x1b[>4m"), 1, "{out:?}");
+    }
+
+    #[test]
+    fn alt_screen_forwarding_keeps_queries_behind_passthrough() {
+        // Only the reply-less key-modifier resource is forwarded without
+        // passthrough: the kitty protocol and capability queries are not.
+        let out = rendered_appearance(
+            false,
+            false,
+            &[b"\x1b[?1049h", b"\x1b[>1u\x1b[>q\x1b[c\x1b[>4;1m"],
+        );
+        for seq in [&b"\x1b[>1u"[..], b"\x1b[>q", b"\x1b[c"] {
+            assert_eq!(count(&out, seq), 0, "{seq:?} leaked: {out:?}");
+        }
+        assert_eq!(count(&out, b"\x1b[>4;1m"), 1, "{out:?}");
     }
 
     #[test]

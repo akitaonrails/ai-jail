@@ -201,6 +201,10 @@ const TERMINAL_RESET_SEQ: &str = concat!(
     "\x1b[?1005l\x1b[?1006l\x1b[?1015l",
     // Pop kitty keyboard protocol (no-op if not pushed).
     "\x1b[<u",
+    // Reset xterm modifyOtherKeys (no-op if not set, #301). Kept before
+    // the SGR reset: a terminal that misreads it as SGR 4 (underline)
+    // has that undone below.
+    "\x1b[>4m",
     // Make the cursor visible again.
     "\x1b[?25h",
     // Reset SGR (colors/attrs).
@@ -227,6 +231,15 @@ pub fn terminal_reset() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_reset_seq_resets_modify_other_keys_before_sgr() {
+        // #301: a child that exits (or crashes) with modifyOtherKeys on
+        // must not leave the shell receiving `;5;100~` for Ctrl+D.
+        let reset = TERMINAL_RESET_SEQ.find("\x1b[>4m").expect("reset");
+        let sgr = TERMINAL_RESET_SEQ.find("\x1b[0m").expect("sgr reset");
+        assert!(reset < sgr, "SGR reset must follow the XTMODKEYS reset");
+    }
 
     #[test]
     fn terminal_reset_seq_covers_mouse_modes() {
