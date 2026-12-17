@@ -277,6 +277,14 @@ safe — a member can add store paths but not replace someone else's — so it i
 required rather than assumed: a group-writable store without it is refused.
 The binary itself must still carry no write bits.
 
+A `--rw-map` or `--map` whose host path does not exist at launch is skipped
+with a warning on Linux, where bubblewrap cannot bind a missing source. macOS
+Seatbelt rules do not need the path to exist, so a missing `--rw-map` still
+grants that path (a subtree, if the jail creates a directory there) for tools
+that create, lock and remove a fixed-path file on every run. A missing `--map`
+is skipped on both. A missing map that resolves into the trusted config store,
+including through a symlinked parent, is refused like an existing one.
+
 macOS starts with no global reads, network, or host IPC, and supports the same
 opt-in `--agent-state` credential mounts as Linux. Filtered egress
 (`--allow-host`) replaces the blanket network denial with one endpoint-scoped
