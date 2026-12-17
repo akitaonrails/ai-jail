@@ -1673,11 +1673,9 @@ fn macos_writable_paths(
         }
     }
 
-    for p in &config.rw_maps {
-        if super::path_exists(p) {
-            paths.push(p.clone());
-        }
-    }
+    // A missing rw map still gets its rule (#208): a tool may create the
+    // path during the run, and Seatbelt rules do not need it to exist.
+    paths.extend(config.rw_maps.iter().cloned());
 
     paths
 }
@@ -1909,7 +1907,13 @@ fn macos_read_paths(config: &Config, project_dir: &Path) -> Vec<PathBuf> {
         }
     }
 
-    for p in config.rw_maps.iter().chain(config.ro_maps.iter()) {
+    // A missing rw map is granted like its write rule (#208). A missing
+    // ro map stays skipped: there is nothing to read, and the launch
+    // warns about it.
+    for p in &config.rw_maps {
+        push_unique(canonicalize_or_keep(&crate::config::map_source(p)));
+    }
+    for p in &config.ro_maps {
         let source = crate::config::map_source(p);
         if super::path_exists(&source) {
             push_unique(canonicalize_or_keep(&source));
@@ -2177,6 +2181,48 @@ mod tests {
                 1,
                 "explicit --deny-path ~/.docker must suppress post-deny allow"
             );
+        }
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn regression_208_profile_grants_rw_map_whose_target_is_missing() {
+        // A tool that creates, locks and unlinks a fixed-path file finds it
+        // absent at launch. prepare_seatbelt_config keeps that map (#208);
+        // the profile must grant it too, or the tool gets EPERM.
+        let _env = ENV_LOCK.lock().unwrap();
+        let home = std::env::temp_dir()
+            .join(format!("ai-jail-seatbelt-208-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let project = home.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        // Canonical like the profile: /var -> /private/var on macOS.
+        let home = std::fs::canonicalize(&home).unwrap();
+        let project = std::fs::canonicalize(&project).unwrap();
+        let _home = EnvVarGuard::set("HOME", home.as_os_str());
+
+        let lock = home.join(".example-lock");
+        let config = Config {
+            command: vec!["bash".into()],
+            no_mise: Some(true),
+            rw_maps: vec![lock.clone()],
+            ..Config::default()
+        };
+        let profile = generate_sbpl_profile(&config, &project);
+        for action in ["file-read*", "file-write*"] {
+            let rule =
+                format!("(allow {action} (subpath \"{}\"))", lock.display());
+            assert!(profile.contains(&rule), "missing {rule}:\n{profile}");
+        }
+
+        if Path::new("/usr/bin/sandbox-exec").is_file() && !already_sandboxed()
+        {
+            assert!(
+                run_with_profile(&profile, "/usr/bin/touch", &lock),
+                "creating the mapped path must be allowed"
+            );
+            assert!(lock.exists());
         }
 
         let _ = std::fs::remove_dir_all(&home);
