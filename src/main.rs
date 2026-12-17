@@ -2960,6 +2960,9 @@ mod tests {
     #[test]
     fn claude_dir_warning_cases() {
         use std::fs;
+        // Other tests point TMPDIR at hostile paths; hold the lock so
+        // temp_dir() is stable for the whole case list.
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let root = std::env::temp_dir()
             .join(format!("aij-claude-dir-warn-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
