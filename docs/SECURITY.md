@@ -235,6 +235,13 @@ Selecting it or passing `--agent-state` mounts the harness state so it starts
 pre-authenticated. `--no-agent-state` forces an isolated, logged-out run. Use
 `--no-private-home` only as an explicit broad host-home exception.
 
+Shared agent state is the host's own login, not a copy. Signing out inside
+the jail signs the host out, and per its 2.1.348 changelog Claude Code in a
+container that mounts `.credentials.json` also erases the host's saved plugin
+secrets. The same applies to a `--claude-dir` that names the host's own
+Claude config directory. Use `--no-agent-state` when the jail needs a login
+of its own.
+
 On macOS outside lockdown, Codex can reach named system services needed for
 startup even with `--no-agent-state`. These include managed preferences
 (including the two named CFPreferences shared-memory regions), TLS trust,

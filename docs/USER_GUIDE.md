@@ -821,6 +821,10 @@ ai-jail warns on stderr if the host has `~/.claude/CLAUDE.md` and
 `PATH/CLAUDE.md` neither links nor imports it. The check is a line-based
 heuristic.
 
+A `--claude-dir` that names the host's own Claude config directory shares the
+host's login like agent state does: signing out inside the jail signs the
+host out too.
+
 ## Documentation drift controls
 
 The screen sketches above are curated walkthroughs, not byte-for-byte terminal

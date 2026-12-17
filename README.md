@@ -202,7 +202,11 @@ ai-jail devin --permission-mode dangerous
   those credentials for the life of the launch. First-time interactive
   onboarding preselects this as part of `For developers`; review or disable it
   before saving if you want a logged-out jail. `--no-agent-state` forces an
-  isolated, logged-out run.
+  isolated, logged-out run. The jail shares the host's sign-in, so signing
+  out inside it (Claude Code `/logout`) signs the host out too; per its
+  2.1.348 changelog, Claude Code in a container that mounts
+  `.credentials.json` also erases the host's saved plugin secrets. Sign out
+  on the host, or use `--no-agent-state` for a jail with its own login.
 - **Approved dev toolchains (`--toolchains`):** persistent, jail-owned dependency
   caches (cargo/npm/go/maven/...), the Rust toolchain mapped read-only,
   and, when the network posture is otherwise unset, filtered egress to
