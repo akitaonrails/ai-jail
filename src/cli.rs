@@ -211,6 +211,10 @@ OPTIONS:
                                    127.0.0.1:PORT (Linux; repeatable; cannot combine with
                                    --network; every host process on loopback can reach it)
     --claude-dir <PATH>            Use PATH as Claude config dir (sets CLAUDE_CONFIG_DIR)
+                                   Per Claude Code's 2.1.347 changelog it then skips
+                                   ~/.claude/CLAUDE.md and ~/.claude/rules: add
+                                   `@~/.claude/CLAUDE.md` to <PATH>/CLAUDE.md and link
+                                   <PATH>/rules (~/.claude may be hidden in the jail)
     --clean                        Ignore saved and legacy project policy, start fresh
     --dry-run                      Print the sandbox command without executing
     --init                         Create/update external per-project config and exit
@@ -3709,7 +3713,7 @@ mod interface_profile_tests {
     pictures browser_profile private_home no_landlock no_status_bar
     status_bar_style resize_redraw_key no_seccomp no_rlimits
     systemd_user allow_tcp_ports allow_hosts
-    forward_ports publish_ports claude_dir inherit_env env_pass
+    forward_ports publish_ports inherit_env env_pass
     env_from_file secret_hosts trust_project_config update_check
     audit_log
 ";
@@ -3729,10 +3733,10 @@ mod interface_profile_tests {
     --no-docker --docker --tailscale --no-tailscale --landlock
     --no-landlock --seccomp --no-seccomp --rlimits --no-rlimits --ssh
     --no-ssh --pictures --no-pictures --clean
-    --rw-map --overlay-map --map --mask --deny-path
+    --rw-map --overlay-map --mask --deny-path
     --mask-except --deny-path-except --hide-dotdir --allow-tcp-port
     --systemd-user --no-systemd-user
-    --no-worktree --browser --no-browser --claude-dir --x11
+    --no-worktree --browser --no-browser --x11
     --no-x11 --host-shm --no-host-shm --terminal-passthrough
     --no-terminal-passthrough --agent-state --no-agent-state
     --publish-port --inherit-env --no-inherit-env --update-check

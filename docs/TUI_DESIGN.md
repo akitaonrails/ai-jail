@@ -249,6 +249,10 @@ must still appear in the final `Complete effective access` review.
   widens is printed as a `profile=NAME widens=FIELD` line before the launch.
 - `--cpus LIST` and `cpus`: the CPU set, locked by seccomp, Linux only. The
   review shows it as `cpus=LIST`.
+- `--claude-dir PATH` and `claude_dir`: an explicit Claude config directory
+  (`CLAUDE_CONFIG_DIR`), trusted-global or CLI only. It names a host path
+  that onboarding cannot validate as a checklist row. The review shows it as
+  `claude-dir PATH`.
 
 ## Plain-terminal fallback
 
