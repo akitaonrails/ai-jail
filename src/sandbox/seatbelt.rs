@@ -1863,6 +1863,13 @@ fn macos_read_paths(config: &Config, project_dir: &Path) -> Vec<PathBuf> {
                 push_unique(canonicalize_or_keep(p));
             }
         }
+        // macos_writable_paths grants --claude-dir under the same
+        // conditions; Claude Code also has to read its settings there.
+        if let Some(dir) = &config.claude_dir
+            && super::path_exists(dir)
+        {
+            push_unique(canonicalize_or_keep(dir));
+        }
         // Without a read allowance on the command's install paths the
         // exec fails before the agent starts (#81). Unlike Linux, where
         // everything outside the private $HOME is already bind-mounted,
@@ -2223,6 +2230,66 @@ mod tests {
                 "creating the mapped path must be allowed"
             );
             assert!(lock.exists());
+        }
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn claude_dir_is_readable_as_well_as_writable() {
+        let _env = ENV_LOCK.lock().unwrap();
+        let home = std::env::temp_dir().join(format!(
+            "ai-jail-seatbelt-claude-dir-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        let project = home.join("project");
+        let claude_dir = home.join(".claude-work");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        // Canonical like the profile: /var -> /private/var on macOS.
+        let home = std::fs::canonicalize(&home).unwrap();
+        let project = std::fs::canonicalize(&project).unwrap();
+        let claude_dir = std::fs::canonicalize(&claude_dir).unwrap();
+        let settings = claude_dir.join("settings.json");
+        std::fs::write(&settings, "{}").unwrap();
+        let _home = EnvVarGuard::set("HOME", home.as_os_str());
+
+        let config = Config {
+            command: vec!["bash".into()],
+            no_mise: Some(true),
+            claude_dir: Some(claude_dir.clone()),
+            ..Config::default()
+        };
+        let profile = generate_sbpl_profile(&config, &project);
+        for action in ["file-read*", "file-write*"] {
+            let rule = format!(
+                "(allow {action} (subpath \"{}\"))",
+                claude_dir.display()
+            );
+            assert!(profile.contains(&rule), "missing {rule}:\n{profile}");
+        }
+
+        // Lockdown grants neither, as before.
+        let lockdown = generate_sbpl_profile(
+            &Config {
+                lockdown: Some(true),
+                ..config.clone()
+            },
+            &project,
+        );
+        assert!(
+            !lockdown
+                .contains(&format!("(subpath \"{}\")", claude_dir.display())),
+            "lockdown must not grant --claude-dir:\n{lockdown}"
+        );
+
+        if Path::new("/usr/bin/sandbox-exec").is_file() && !already_sandboxed()
+        {
+            assert!(
+                run_with_profile(&profile, "/bin/cat", &settings),
+                "reading a file in --claude-dir must be allowed"
+            );
         }
 
         let _ = std::fs::remove_dir_all(&home);
