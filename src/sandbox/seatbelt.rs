@@ -368,9 +368,7 @@ fn canonicalize_or_keep(p: &Path) -> PathBuf {
     super::canonicalize_existing_prefix(p)
 }
 
-/// Append one character to an SBPL-string-escaped output. Shared
-/// between `sbpl_escape` (plain literal) and `sbpl_regex_escape`
-/// (regex literal — adds metacharacter escaping on top).
+/// Append one character to an SBPL-string-escaped output.
 fn push_sbpl_escaped(c: char, out: &mut String) {
     match c {
         '\\' => out.push_str("\\\\"),
@@ -390,23 +388,30 @@ fn sbpl_escape(input: &str) -> String {
     out
 }
 
-/// Escape a literal path for use as an SBPL regex pattern.
-/// Escapes both regex metacharacters and SBPL string characters.
+/// Escape a literal path for use in an SBPL regex pattern: regex
+/// metacharacters and backslashes get a backslash. Wrap the finished
+/// pattern with `sbpl_regex`, which adds the SBPL string escaping.
 fn sbpl_regex_escape(input: &str) -> String {
     let mut out = String::with_capacity(input.len() * 2);
     for c in input.chars() {
         match c {
-            // Regex metacharacters get a single backslash; the SBPL
-            // string-escape pass below then escapes that backslash again.
             '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '^'
-            | '$' | '|' => {
+            | '$' | '|' | '\\' => {
                 out.push('\\');
                 out.push(c);
             }
-            _ => push_sbpl_escaped(c, &mut out),
+            _ => out.push(c),
         }
     }
     out
+}
+
+/// A `(regex ...)` filter for `pattern`, as a plain string literal. A raw
+/// `#"..."` literal cannot hold a `"`, and it would hand the regex an
+/// escaped newline as `\n`, which the regex reads as a plain `n`. The
+/// SBPL string escaping also doubles the pattern's regex backslashes.
+fn sbpl_regex(pattern: &str) -> String {
+    format!("(regex \"{}\")", sbpl_escape(pattern))
 }
 
 fn sbpl_path(p: &Path) -> String {
@@ -1244,7 +1249,8 @@ fn push_file_write_section(
                 "^{regex_escaped}(\\.tmp\\.[0-9]+\\.[0-9a-f]+|\\.lock)$"
             );
             profile.push_str(&format!(
-                "(allow file-write* (regex #\"{siblings}\"))\n"
+                "(allow file-write* {})\n",
+                sbpl_regex(&siblings)
             ));
         }
     }
@@ -1274,10 +1280,10 @@ fn push_git_metadata_write_denies(
     profile
         .push_str("; Git metadata write protection (--protect-git-metadata)\n");
     profile.push_str(&format!(
-        "(deny file-write*\n\
-         \x20 (regex #\"^{proj}/(.*/)?\\.git/hooks(/.*)?$\")\n\
-         \x20 (regex #\"^{proj}/(.*/)?\\.git/config(\\.worktree)?$\")\n\
-         \x20 (regex #\"^{proj}/(.*/)?\\.gitmodules$\"))\n"
+        "(deny file-write*\n  {}\n  {}\n  {})\n",
+        sbpl_regex(&format!("^{proj}/(.*/)?\\.git/hooks(/.*)?$")),
+        sbpl_regex(&format!("^{proj}/(.*/)?\\.git/config(\\.worktree)?$")),
+        sbpl_regex(&format!("^{proj}/(.*/)?\\.gitmodules$")),
     ));
     if let Some(worktree) =
         super::discover_git_worktree_paths(config, project_dir, false)
@@ -1287,9 +1293,9 @@ fn push_git_metadata_write_denies(
             let wt = sbpl_regex_escape(canonical_wt.to_string_lossy().as_ref());
             let wt = wt.trim_end_matches('/');
             profile.push_str(&format!(
-                "(deny file-write*\n\
-                 \x20 (regex #\"^{wt}/hooks(/.*)?$\")\n\
-                 \x20 (regex #\"^{wt}/config(\\.worktree)?$\"))\n"
+                "(deny file-write*\n  {}\n  {})\n",
+                sbpl_regex(&format!("^{wt}/hooks(/.*)?$")),
+                sbpl_regex(&format!("^{wt}/config(\\.worktree)?$")),
             ));
         }
     }
@@ -3531,6 +3537,13 @@ mod tests {
     }
 
     #[test]
+    fn sbpl_regex_keeps_quote_backslash_and_newline_in_a_path() {
+        let filter =
+            sbpl_regex(&format!("^{}$", sbpl_regex_escape("/a\"b\\c.d\ne")));
+        assert_eq!(filter, "(regex \"^/a\\\"b\\\\\\\\c\\\\.d\\ne$\")");
+    }
+
+    #[test]
     fn atomic_paths_gets_bounded_atomic_write_rules() {
         let _env = ENV_LOCK.lock().unwrap();
         use std::fs;
@@ -3554,7 +3567,8 @@ mod tests {
 
         let canonical = canonicalize_or_keep(&claude_json);
         let path_str = canonical.to_string_lossy();
-        let regex_escaped = sbpl_regex_escape(&path_str);
+        // The regex is a plain SBPL string, so its backslashes are doubled.
+        let regex_escaped = sbpl_escape(&sbpl_regex_escape(&path_str));
 
         let _ = fs::remove_dir_all(&fake_home);
 
@@ -3565,8 +3579,8 @@ mod tests {
             ".claude.json must have a literal write rule"
         );
         let bounded = format!(
-            "(allow file-write* (regex #\"^{regex_escaped}\
-             (\\.tmp\\.[0-9]+\\.[0-9a-f]+|\\.lock)$\"))"
+            "(allow file-write* (regex \"^{regex_escaped}\
+             (\\\\.tmp\\\\.[0-9]+\\\\.[0-9a-f]+|\\\\.lock)$\"))"
         );
         assert!(
             profile.contains(&bounded),
@@ -3576,7 +3590,7 @@ mod tests {
         // .claude.json.bak — the regex must be anchored at both ends.
         assert!(
             !profile.contains(&format!(
-                "(allow file-write* (regex #\"^{regex_escaped}\"))"
+                "(allow file-write* (regex \"^{regex_escaped}\"))"
             )),
             "regex must not be an unbounded prefix"
         );
@@ -3881,6 +3895,133 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn protect_git_metadata_holds_with_quote_or_newline_in_project_path() {
+        // The rules are regexes built from the project path. They used to
+        // be raw #"..." literals: a `"` ended the literal early, so the
+        // profile failed to compile, and a newline or tab went in as `\n`
+        // or `\t`, which the regex reads as a plain `n` or `t`, so the
+        // rules missed and `.git/hooks` stayed writable.
+        let _lock = ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "ai-jail-seatbelt-special-project-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let _home = EnvVarGuard::set("HOME", &root);
+        let config = Config {
+            protect_git_metadata: Some(true),
+            ..Config::default()
+        };
+
+        for (name, in_profile) in [
+            ("quote\"and\\backslash", "quote\\\"and\\\\\\\\backslash/"),
+            ("new\nline\ttab", "new\\nline\\ttab/"),
+        ] {
+            let project = root.join(name);
+            std::fs::create_dir_all(project.join(".git/hooks")).unwrap();
+            let profile = generate_sbpl_profile(&config, &project);
+            assert!(
+                profile.contains(&format!(
+                    "{in_profile}(.*/)?\\\\.git/hooks(/.*)?$\")"
+                )),
+                "{profile}"
+            );
+
+            if Path::new("/usr/bin/sandbox-exec").is_file()
+                && !already_sandboxed()
+            {
+                let canonical = std::fs::canonicalize(&project).unwrap();
+                let output = Command::new("/usr/bin/sandbox-exec")
+                    .args([
+                        "-p",
+                        &profile,
+                        "--",
+                        "/bin/sh",
+                        "-c",
+                        "set -eu; \
+                         if (printf x > .git/hooks/pre-commit) 2>/dev/null; then exit 10; fi; \
+                         printf ok > probe",
+                    ])
+                    .current_dir(&canonical)
+                    .output()
+                    .expect("sandbox-exec");
+                assert!(
+                    output.status.success(),
+                    "{name:?}: status={:?}, stderr={}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert!(!canonical.join(".git/hooks/pre-commit").exists());
+                assert_eq!(
+                    std::fs::read_to_string(canonical.join("probe")).unwrap(),
+                    "ok"
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn protect_git_metadata_holds_with_quote_or_newline_in_worktree_paths() {
+        // Linked worktree git dirs get the same regex rules as the project.
+        let _lock = ENV_LOCK.lock().unwrap();
+        let fixture = linked_worktree_fixture("seatbelt-protect-wt-\"q\nnl");
+        let _home = EnvVarGuard::set("HOME", &fixture.root);
+        let config = Config {
+            protect_git_metadata: Some(true),
+            no_worktree: Some(false),
+            ..Config::default()
+        };
+        let profile = generate_sbpl_profile(&config, &fixture.project_dir);
+        for dir in [&fixture.git_dir, &fixture.common_dir] {
+            let hooks = sbpl_regex(&format!(
+                "^{}/hooks(/.*)?$",
+                sbpl_regex_escape(dir.to_string_lossy().as_ref())
+            ));
+            assert!(profile.contains(&hooks), "{profile}");
+        }
+
+        if Path::new("/usr/bin/sandbox-exec").is_file() && !already_sandboxed()
+        {
+            let output = Command::new("/usr/bin/sandbox-exec")
+                .args([
+                    "-p",
+                    &profile,
+                    "--",
+                    "/bin/sh",
+                    "-c",
+                    "set -eu; \
+                     for d in \"$1\" \"$2\"; do \
+                     if /bin/mkdir \"$d/hooks\" 2>/dev/null; then exit 10; fi; \
+                     if (printf x > \"$d/config\") 2>/dev/null; then exit 11; fi; \
+                     done; \
+                     printf ok > \"$1/HEAD\"",
+                    "sh",
+                    fixture.git_dir.to_str().unwrap(),
+                    fixture.common_dir.to_str().unwrap(),
+                ])
+                .current_dir(&fixture.project_dir)
+                .output()
+                .expect("sandbox-exec");
+            assert!(
+                output.status.success(),
+                "status={:?}, stderr={}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            for dir in [&fixture.git_dir, &fixture.common_dir] {
+                assert!(!dir.join("hooks").exists());
+                assert!(!dir.join("config").exists());
+            }
+            assert_eq!(
+                std::fs::read_to_string(fixture.git_dir.join("HEAD")).unwrap(),
+                "ok"
+            );
+        }
     }
 
     #[test]
