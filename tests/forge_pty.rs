@@ -72,7 +72,12 @@ fn run_pty(
     let mut transcript = Vec::new();
     for (prompt, input) in exchanges {
         let deadline = Instant::now() + PTY_DEADLINE;
-        while !String::from_utf8_lossy(&transcript).contains(prompt) {
+        // Match without the PTY's \r so a prompt can name its line end:
+        // input sent before the prompt's newline is echoed ahead of it.
+        while !String::from_utf8_lossy(&transcript)
+            .replace('\r', "")
+            .contains(prompt)
+        {
             assert!(
                 Instant::now() < deadline,
                 "missing {prompt:?}: {}",
@@ -163,7 +168,7 @@ fn actual_cli_forge_workflow_matches_documented_transcript() {
             ("comma-separated): ", b"read_repository\n"),
             ("or `never`): ", b"2027-01-31\n"),
             ("Repository token:", b"first-hidden-token\n"),
-            ("Type OPEN to save this authority:", b"OPEN\n"),
+            ("Type OPEN to save this authority:\n", b"OPEN\n"),
         ],
         0,
     );
@@ -175,7 +180,7 @@ fn actual_cli_forge_workflow_matches_documented_transcript() {
             ("comma-separated): ", b"read_repository,write_repository\n"),
             ("or `never`): ", b"2027-06-30\n"),
             ("Repository token:", b"rotated-hidden-token\n"),
-            ("Type OPEN to save this authority:", b"OPEN\n"),
+            ("Type OPEN to save this authority:\n", b"OPEN\n"),
         ],
         0,
     );
