@@ -880,16 +880,30 @@ mod tests {
             None
         );
 
-        // 2. With root "/" as trust anchor (production), even a 0700 dir under
-        //    /tmp is refused because /tmp itself is world-writable (01777).
-        let user_gh = trusted_user_bin.join("gh");
-        write_exe(&user_gh);
+        // 2. Even a 0700 directory is refused when an ancestor above it is
+        //    sticky/world-writable (01777, like /tmp on Linux and /private/tmp
+        //    on macOS; std::env::temp_dir() on macOS is the user-owned 0700
+        //    _CS_DARWIN_USER_TEMP_DIR, so build the 01777 ancestor explicitly).
+        let world_parent = root.join("world-tmp");
+        let world_sub_bin = world_parent.join("sub-bin");
+        std::fs::create_dir_all(&world_sub_bin).unwrap();
+        std::fs::set_permissions(
+            &world_parent,
+            std::fs::Permissions::from_mode(0o1777),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            &world_sub_bin,
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        write_exe(&world_sub_bin.join("gh"));
         assert_eq!(
             resolve_gh_executable_with(
                 &project,
-                Some(OsStr::new(&trusted_user_bin.display().to_string())),
+                Some(OsStr::new(&world_sub_bin.display().to_string())),
                 &[],
-                Path::new("/"),
+                &root,
                 &fake_nix,
                 euid,
             ),
@@ -898,6 +912,8 @@ mod tests {
 
         // 3. Under a non-writable anchor, a user-owned non-writable absolute
         //    PATH entry outside cwd resolves after skipping all poisoned ones.
+        let user_gh = trusted_user_bin.join("gh");
+        write_exe(&user_gh);
         let with_user =
             format!("{poisoned_path}:{}", trusted_user_bin.display());
         assert_eq!(
