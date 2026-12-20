@@ -250,3 +250,19 @@ git push origin master vX.Y.Z
 The repo sets `tag.gpgSign = true` and a local `user.signingkey`, so release
 tags are annotated and GPG-signed. Always pass `-m`: without it git opens an
 editor for the tag message, which hangs non-interactive shells.
+
+Once the `Release` GitHub Actions workflow completes and the GitHub Release
+assets exist (`crates.io` and Homebrew update automatically in CI, **AUR does
+not**), immediately update and publish both AUR packages (`ai-jail` and
+`ai-jail-bin`) from `packaging/aur/` before finishing the release:
+
+1. Update `pkgver=X.Y.Z` (and `pkgrel=1`) and `sha256sums` in
+   `packaging/aur/PKGBUILD` and `packaging/aur/PKGBUILD-bin` against the
+   published `vX.Y.Z` source tarball, `ai-jail-linux-x86_64.tar.gz.sha256`,
+   and tagged `LICENSE` / `README.md` (see `packaging/aur/README.md`).
+2. Validate both builds in a temporary directory with `makepkg -Ccf`.
+3. Publish both to `aur.archlinux.org` with `./packaging/aur/publish.sh --push`
+   (and `ssh aur@aur.archlinux.org unflag ai-jail` / `unflag ai-jail-bin` if
+   either was flagged out-of-date).
+4. Commit `packaging/aur/PKGBUILD` and `packaging/aur/PKGBUILD-bin` as
+   `chore(aur): bump to vX.Y.Z` and push to `origin master`.
