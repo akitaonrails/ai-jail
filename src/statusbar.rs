@@ -286,11 +286,39 @@ pub fn take_requests() -> bool {
     DIRTY.swap(false, Ordering::SeqCst)
 }
 
+/// Trusted system `curl` for the unsandboxed host update check. Never uses a
+/// PATH lookup so a relative or project-writable PATH entry cannot execute a
+/// repo-supplied binary on the host.
+fn trusted_curl_binary() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        crate::sandbox::bwrap::trusted_system_binary("curl")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let path = std::path::Path::new("/usr/bin/curl").canonicalize().ok()?;
+        let meta = path.metadata().ok()?;
+        (meta.is_file()
+            && meta.uid() == 0
+            && meta.mode() & 0o111 != 0
+            && meta.mode() & 0o022 == 0)
+            .then_some(path)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
+}
+
 /// Spawn a background thread to check GitHub for a newer release.
 /// Fire-and-forget; any error is silently ignored.
 pub fn check_update_background() {
     std::thread::spawn(|| {
-        let output = match std::process::Command::new("curl")
+        let Some(curl) = trusted_curl_binary() else {
+            return;
+        };
+        let output = match std::process::Command::new(curl)
             .args([
                 "-sL",
                 "-m",
@@ -697,5 +725,30 @@ mod tests {
         let safe = safe_metadata_bytes(b"project\x1b]52;c;secret\x07");
         assert!(!safe.contains(&0x1b));
         assert_eq!(safe, b"project?]52;c;secret?");
+    }
+
+    #[test]
+    fn regression_trusted_curl_never_resolves_from_untrusted_temp_dir() {
+        let fake_dir = std::env::temp_dir()
+            .join(format!("ai-jail-curl-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&fake_dir);
+        let fake_curl = fake_dir.join("curl");
+        std::fs::write(&fake_curl, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                &fake_curl,
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
+
+        if let Some(resolved) = trusted_curl_binary() {
+            assert!(resolved.is_absolute());
+            assert!(!resolved.starts_with(&fake_dir));
+            assert!(!resolved.starts_with(std::env::temp_dir()));
+        }
+        let _ = std::fs::remove_dir_all(&fake_dir);
     }
 }

@@ -1,8 +1,10 @@
 //! Launch-only GitHub CLI authentication for the active github.com account.
 
 use crate::config::{self, Config};
+use std::ffi::OsStr;
 use std::io::Read;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -10,6 +12,15 @@ use std::time::{Duration, Instant};
 const GH_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_TOKEN_BYTES: u64 = 4096;
 const LOOKUP_WARNING: &str = "GitHub token unavailable from host gh; mounted configuration may still authenticate";
+const NIX_STORE: &str = "/nix/store";
+const SYSTEM_GH_PREFIXES: &[&str] = &[
+    "/usr/bin",
+    "/bin",
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    "/opt/local/bin",
+    "/run/current-system/sw/bin",
+];
 
 pub struct GitHubSetup {
     pub config_dir: Option<PathBuf>,
@@ -18,7 +29,9 @@ pub struct GitHubSetup {
 
 pub fn prepare(config: &mut Config, cwd: &Path, dry_run: bool) -> GitHubSetup {
     let host_env: Vec<(String, String)> = std::env::vars().collect();
-    prepare_with(config, cwd, dry_run, &host_env, gh_auth_token)
+    prepare_with(config, cwd, dry_run, &host_env, |config_dir| {
+        gh_auth_token(cwd, &host_env, config_dir)
+    })
 }
 
 fn env_value<'a>(env: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -151,8 +164,192 @@ fn valid_token(output: String) -> Result<String, ()> {
     Ok(token.to_string())
 }
 
-fn gh_auth_token(config_dir: &Path) -> Result<String, ()> {
-    gh_auth_token_from(Path::new("gh"), config_dir, GH_TIMEOUT)
+fn gh_auth_token(
+    cwd: &Path,
+    host_env: &[(String, String)],
+    config_dir: &Path,
+) -> Result<String, ()> {
+    let executable = resolve_gh_executable(cwd, host_env).ok_or(())?;
+    gh_auth_token_from(&executable, config_dir, GH_TIMEOUT)
+}
+
+fn resolve_gh_executable(
+    cwd: &Path,
+    host_env: &[(String, String)],
+) -> Option<PathBuf> {
+    let path_env = env_value(host_env, "PATH").map(OsStr::new);
+    let euid = unsafe { nix::libc::geteuid() };
+    let prefixes: Vec<&Path> =
+        SYSTEM_GH_PREFIXES.iter().map(Path::new).collect();
+    resolve_gh_executable_with(
+        cwd,
+        path_env,
+        &prefixes,
+        Path::new("/"),
+        Path::new(NIX_STORE),
+        euid,
+    )
+}
+
+fn resolve_gh_executable_with(
+    cwd: &Path,
+    path_env: Option<&OsStr>,
+    system_prefixes: &[&Path],
+    trust_anchor: &Path,
+    nix_store: &Path,
+    euid: u32,
+) -> Option<PathBuf> {
+    // Fail closed if the project checkout cannot be canonicalized: we run
+    // outside the sandbox, so any lookalike inside cwd must never win.
+    let canonical_cwd = std::fs::canonicalize(cwd).ok()?;
+    let canonical_anchor = std::fs::canonicalize(trust_anchor)
+        .unwrap_or_else(|_| trust_anchor.to_path_buf());
+
+    for dir in system_prefixes {
+        if let Some(found) = trusted_gh_in_dir(
+            dir,
+            cwd,
+            &canonical_cwd,
+            trust_anchor,
+            &canonical_anchor,
+            nix_store,
+            euid,
+        ) {
+            return Some(found);
+        }
+    }
+
+    let paths = path_env?;
+    for dir in std::env::split_paths(paths) {
+        if let Some(found) = trusted_gh_in_dir(
+            &dir,
+            cwd,
+            &canonical_cwd,
+            trust_anchor,
+            &canonical_anchor,
+            nix_store,
+            euid,
+        ) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn trusted_gh_in_dir(
+    dir: &Path,
+    cwd: &Path,
+    canonical_cwd: &Path,
+    raw_anchor: &Path,
+    canonical_anchor: &Path,
+    nix_store: &Path,
+    euid: u32,
+) -> Option<PathBuf> {
+    // Never resolve empty ("", "."), relative ("./bin", "bin"), or project
+    // directories in the unsandboxed host supervisor.
+    if dir.as_os_str().is_empty()
+        || !dir.is_absolute()
+        || dir.starts_with(cwd)
+        || dir.starts_with(canonical_cwd)
+    {
+        return None;
+    }
+
+    let canonical_dir = std::fs::canonicalize(dir).ok()?;
+    if canonical_dir.starts_with(canonical_cwd) {
+        return None;
+    }
+
+    let presented = dir.join("gh");
+    let canonical_bin = std::fs::canonicalize(&presented).ok()?;
+    if canonical_bin.starts_with(canonical_cwd) {
+        return None;
+    }
+
+    let meta = std::fs::symlink_metadata(&canonical_bin).ok()?;
+    if meta.file_type().is_symlink()
+        || !meta.is_file()
+        || meta.mode() & 0o111 == 0
+    {
+        return None;
+    }
+
+    let in_nix_store = canonical_bin.starts_with(nix_store)
+        && nix_store_is_protected(nix_store);
+    if in_nix_store {
+        if meta.mode() & 0o222 != 0 {
+            return None;
+        }
+    } else if (meta.uid() != 0 && meta.uid() != euid)
+        || meta.mode() & 0o022 != 0
+    {
+        return None;
+    }
+
+    if !trusted_ancestors(
+        &presented,
+        raw_anchor,
+        canonical_anchor,
+        nix_store,
+        euid,
+    ) || !trusted_ancestors(
+        &canonical_bin,
+        raw_anchor,
+        canonical_anchor,
+        nix_store,
+        euid,
+    ) {
+        return None;
+    }
+
+    Some(canonical_bin)
+}
+
+fn nix_store_is_protected(store: &Path) -> bool {
+    store.metadata().is_ok_and(|meta| {
+        let mode = meta.mode();
+        meta.is_dir()
+            && (meta.uid() == 0 || meta.uid() == 65534)
+            && mode & 0o002 == 0
+            && (mode & 0o020 == 0 || mode & 0o1000 != 0)
+    })
+}
+
+fn trusted_ancestors(
+    leaf: &Path,
+    raw_anchor: &Path,
+    canonical_anchor: &Path,
+    nix_store: &Path,
+    euid: u32,
+) -> bool {
+    let nix_protected = nix_store_is_protected(nix_store);
+    let mut current = leaf.parent();
+    while let Some(anc) = current {
+        if anc.as_os_str().is_empty() {
+            break;
+        }
+        if nix_protected && anc.starts_with(nix_store) {
+            current = anc.parent();
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(anc) else {
+            return false;
+        };
+        if meta.uid() != 0 && meta.uid() != euid {
+            return false;
+        }
+        if !meta.file_type().is_symlink()
+            && (!meta.is_dir() || meta.mode() & 0o022 != 0)
+        {
+            return false;
+        }
+        if anc == raw_anchor || anc == canonical_anchor {
+            break;
+        }
+        current = anc.parent();
+    }
+    true
 }
 
 fn gh_auth_token_from(
@@ -591,5 +788,145 @@ mod tests {
         std::fs::remove_file(&script).unwrap();
         assert!(result.is_err());
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn regression_host_gh_resolution_refuses_relative_project_and_writable_paths()
+     {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "ai-jail-gh-resolve-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+
+        let project = root.join("project");
+        let project_bin = project.join("bin");
+        let writable_dir = root.join("writable-bin");
+        let link_dir = root.join("outside-link-bin");
+        let trusted_user_bin = root.join("user-bin");
+        let trusted_sys_bin = root.join("sys-bin");
+        for dir in [
+            &project_bin,
+            &writable_dir,
+            &link_dir,
+            &trusted_user_bin,
+            &trusted_sys_bin,
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::set_permissions(
+                dir,
+                std::fs::Permissions::from_mode(0o700),
+            )
+            .unwrap();
+        }
+        std::fs::set_permissions(
+            &project,
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+
+        let write_exe = |path: &Path| {
+            std::fs::write(path, "#!/bin/sh\nprintf 'ghp_test\\n'\n").unwrap();
+            std::fs::set_permissions(
+                path,
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        };
+
+        // Lookalikes in cwd, cwd/bin, a world/group-writable dir, and an
+        // outside symlink targeting a binary inside cwd.
+        let cwd_gh = project.join("gh");
+        let cwd_bin_gh = project_bin.join("gh");
+        let writable_gh = writable_dir.join("gh");
+        write_exe(&cwd_gh);
+        write_exe(&cwd_bin_gh);
+        write_exe(&writable_gh);
+        std::fs::set_permissions(
+            &writable_dir,
+            std::fs::Permissions::from_mode(0o775),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&cwd_gh, link_dir.join("gh")).unwrap();
+
+        let euid = unsafe { nix::libc::geteuid() };
+        let fake_nix = root.join("no-nix-store");
+        let poisoned_path = format!(
+            ":.:./bin:{}:{}:{}",
+            project_bin.display(),
+            writable_dir.display(),
+            link_dir.display()
+        );
+
+        // 1. None of the poisoned entries resolve when no trusted gh exists.
+        assert_eq!(
+            resolve_gh_executable_with(
+                &project,
+                Some(OsStr::new(&poisoned_path)),
+                &[],
+                &root,
+                &fake_nix,
+                euid,
+            ),
+            None
+        );
+
+        // 2. With root "/" as trust anchor (production), even a 0700 dir under
+        //    /tmp is refused because /tmp itself is world-writable (01777).
+        let user_gh = trusted_user_bin.join("gh");
+        write_exe(&user_gh);
+        assert_eq!(
+            resolve_gh_executable_with(
+                &project,
+                Some(OsStr::new(&trusted_user_bin.display().to_string())),
+                &[],
+                Path::new("/"),
+                &fake_nix,
+                euid,
+            ),
+            None
+        );
+
+        // 3. Under a non-writable anchor, a user-owned non-writable absolute
+        //    PATH entry outside cwd resolves after skipping all poisoned ones.
+        let with_user =
+            format!("{poisoned_path}:{}", trusted_user_bin.display());
+        assert_eq!(
+            resolve_gh_executable_with(
+                &project,
+                Some(OsStr::new(&with_user)),
+                &[],
+                &root,
+                &fake_nix,
+                euid,
+            ),
+            Some(user_gh.canonicalize().unwrap())
+        );
+
+        // 4. Fixed system prefix wins ahead of PATH entries.
+        let sys_gh = trusted_sys_bin.join("gh");
+        write_exe(&sys_gh);
+        assert_eq!(
+            resolve_gh_executable_with(
+                &project,
+                Some(OsStr::new(&with_user)),
+                &[trusted_sys_bin.as_path()],
+                &root,
+                &fake_nix,
+                euid,
+            ),
+            Some(sys_gh.canonicalize().unwrap())
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -254,6 +254,7 @@ impl HostPrompt for NotifySendPrompt {
             .arg("--wait")
             .arg("--action=allow=Allow")
             .arg("--action=deny=Deny")
+            .arg("--")
             .arg(summary)
             .arg(body)
             .stdin(Stdio::null())
@@ -1105,7 +1106,10 @@ fn prompt_verdict(
 /// notification misleading.
 fn promptable_host(host: &str) -> bool {
     host.parse::<IpAddr>().is_ok()
-        || (host.len() <= 253
+        || (!host.is_empty()
+            && host.len() <= 253
+            && !host.starts_with('-')
+            && !host.ends_with('-')
             && host
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b)))
@@ -3224,6 +3228,73 @@ mod tests {
         // Dismissed or expired: notify-send prints nothing.
         assert_eq!(notify_reply(""), PromptAnswer::NoAnswer);
         assert_eq!(notify_reply("allowed\n"), PromptAnswer::NoAnswer);
+    }
+
+    #[test]
+    fn regression_promptable_host_refuses_empty_and_leading_or_trailing_hyphens()
+     {
+        assert!(promptable_host("api.example.com"));
+        assert!(promptable_host("a-b.example.com"));
+        assert!(promptable_host("1.1.1.1"));
+        assert!(promptable_host("2606:4700:4700::1111"));
+
+        assert!(!promptable_host(""));
+        assert!(!promptable_host("-a"));
+        assert!(!promptable_host("--help"));
+        assert!(!promptable_host("-evil.example.com"));
+        assert!(!promptable_host("evil.example.com-"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn regression_notify_send_prompt_terminates_options_before_positional_text()
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir()
+            .join(format!("ai-jail-notify-endopts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let args_log = root.join("args.log");
+        let script = root.join("notify-send");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\"; done > '{}'\nprintf 'deny\\n'\n",
+                args_log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            &script,
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+
+        let prompt = NotifySendPrompt {
+            program: script,
+            label: "claude".into(),
+            timeout: Duration::from_secs(2),
+        };
+        let answer = prompt.ask("-option-like.test", 443, &[]);
+        assert_eq!(answer, PromptAnswer::Deny);
+
+        let args: Vec<String> = std::fs::read_to_string(&args_log)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        let sep = args.iter().position(|a| a == "--").expect(
+            "notify-send invocation must pass -- before positional args",
+        );
+        assert_eq!(
+            args.len() - sep,
+            3,
+            "exactly summary and body must follow --: {args:?}"
+        );
+        assert!(args[sep + 2].starts_with("-option-like.test:443"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

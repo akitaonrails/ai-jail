@@ -451,6 +451,33 @@ pub(crate) fn validate_destination(value: &str) -> Result<(), String> {
     {
         return Err("SSH destination contains unsupported characters".into());
     }
+    for hop in value.split('>') {
+        if hop.is_empty() || hop.starts_with('-') {
+            return Err(
+                "SSH destination hop cannot be empty or start with '-'".into(),
+            );
+        }
+        let host = match hop.split_once('@') {
+            Some((user, host)) => {
+                if user.is_empty()
+                    || user.starts_with('-')
+                    || host.contains('@')
+                {
+                    return Err(
+                        "SSH destination user segment is malformed".into()
+                    );
+                }
+                host
+            }
+            None => hop,
+        };
+        if host.is_empty() || host.starts_with('-') || host.ends_with('-') {
+            return Err(
+                "SSH destination host cannot be empty or start or end with '-'"
+                    .into(),
+            );
+        }
+    }
     Ok(())
 }
 
@@ -1316,5 +1343,41 @@ mod tests {
             base: base.clone(),
         });
         assert!(!base.exists());
+    }
+
+    #[test]
+    fn regression_validate_destination_refuses_option_like_and_malformed_hops()
+    {
+        for valid in [
+            "github.com",
+            "git@github.com",
+            "bastion.example.com>git@internal.example.com",
+            "deploy_1@host-2.example.com",
+        ] {
+            assert!(
+                validate_destination(valid).is_ok(),
+                "expected valid destination {valid:?}"
+            );
+        }
+
+        for invalid in [
+            "",
+            "-oProxyCommand=id",
+            "-v",
+            "git@-evil.example.com",
+            "git@evil.example.com-",
+            "-git@github.com",
+            "bastion.example.com>-evil.example.com",
+            "bastion.example.com>",
+            ">github.com",
+            "git@",
+            "@github.com",
+            "a@b@github.com",
+        ] {
+            assert!(
+                validate_destination(invalid).is_err(),
+                "expected invalid destination {invalid:?} to be rejected"
+            );
+        }
     }
 }

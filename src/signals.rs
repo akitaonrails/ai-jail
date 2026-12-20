@@ -503,11 +503,11 @@ mod tests {
         );
         let supervisor = std::env::current_exe()
             .unwrap()
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join("ai-jail");
+            .ancestors()
+            .skip(1)
+            .map(|dir| dir.join("ai-jail"))
+            .find(|candidate| candidate.is_file())
+            .expect("built ai-jail binary must exist in target directory");
         let mut command = Command::new(supervisor);
         command
             .env("AI_JAIL_SUPERVISED_EXEC", "1")

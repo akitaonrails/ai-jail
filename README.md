@@ -1130,10 +1130,11 @@ other agent state stays command-specific under private home.
 
 ## mise integration
 
-If [mise](https://mise.jdx.dev/) is on `$PATH`, the sandbox runs
-`mise trust -q`, `mise activate bash`, and `mise env` before your command, so
-agents get the project's language versions. Disable with `--no-mise` or
-`no_mise = true`. It is skipped automatically in `--lockdown` and browser
+If [mise](https://mise.jdx.dev/) is in an absolute `$PATH` entry, the sandbox
+scopes trust to the session via `MISE_TRUSTED_CONFIG_PATHS` (without modifying
+host `trusted-configs`) and runs `mise activate bash` and `mise env` before your
+command, so agents get the project's language versions. Disable with `--no-mise`
+or `no_mise = true`. It is skipped automatically in `--lockdown` and browser
 profile modes.
 
 Activation is best-effort: if mise cannot run, or has neither its config nor
