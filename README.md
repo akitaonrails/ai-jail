@@ -298,6 +298,8 @@ strictest mode:
   less — the agent gets your real host `$HOME` instead of a fresh tmpfs one.
   Reach for it only when you deliberately want that, and prefer `--map` /
   `--rw-map` or a `[commands.<name>]` table for anything narrower.
+  On macOS, this permits reading and writing the existing
+  `~/Library/Caches` directory outside browser mode and lockdown.
 - **`--lockdown`** — the maximum: read-only project directory, toolchains,
   agent-state, registry egress, and most other capabilities disabled, strict
   Landlock and seccomp. It is the closest ai-jail gets to a hard-security
