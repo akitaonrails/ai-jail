@@ -1032,6 +1032,8 @@ fn build_onboarding_effective(
     if !cli.command.is_empty() {
         effective.command = cli.command.clone();
     }
+    effective.runtime_harnesses =
+        command::resolve_harnesses(&effective.command, &cli.harnesses)?;
     config::absolutize_user_paths(&mut effective, project);
     apply_browser_profile(&mut effective, true);
     Ok(effective)
@@ -4048,6 +4050,40 @@ mod tests {
                     .iter()
                     .any(|host| host == "api.anthropic.com")
             );
+        }
+    }
+
+    #[test]
+    fn onboarding_preserves_explicit_harnesses_for_a_wrapper() {
+        let cli = CliArgs {
+            command: vec!["./wrapper".into()],
+            harnesses: vec!["grok".into(), "kimi".into()],
+            agent_state: Some(true),
+            ..CliArgs::default()
+        };
+        let project = Path::new("/project");
+        let interactive = build_onboarding_effective(
+            Config::default(),
+            Config::default(),
+            &cli,
+            Config::default(),
+            project,
+            false,
+        )
+        .unwrap();
+        let mut noninteractive = build_noninteractive_onboarding_effective(
+            &Config::default(),
+            "grok",
+            &cli,
+            Config::default(),
+            project,
+        )
+        .unwrap();
+        crate::onboarding::apply_secure_defaults(&mut noninteractive, &cli);
+
+        for config in [interactive, noninteractive] {
+            assert_eq!(config.effective_harnesses(), ["grok", "kimi"]);
+            assert!(config.agent_state_enabled());
         }
     }
 
