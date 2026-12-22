@@ -1876,6 +1876,15 @@ fn macos_read_paths(config: &Config, project_dir: &Path) -> Vec<PathBuf> {
         {
             push_unique(canonicalize_or_keep(dir));
         }
+        // macos_writable_paths grants ~/Library/Caches under
+        // --no-private-home; tools that keep their caches there, such as
+        // Go's build cache, have to read them back.
+        if !private_home {
+            let lib_caches = super::home_dir().join("Library/Caches");
+            if super::path_exists(&lib_caches) {
+                push_unique(canonicalize_or_keep(&lib_caches));
+            }
+        }
         // Without a read allowance on the command's install paths the
         // exec fails before the agent starts (#81). Unlike Linux, where
         // everything outside the private $HOME is already bind-mounted,
@@ -2295,6 +2304,68 @@ mod tests {
             assert!(
                 run_with_profile(&profile, "/bin/cat", &settings),
                 "reading a file in --claude-dir must be allowed"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn library_caches_is_readable_as_well_as_writable_without_private_home() {
+        let _env = ENV_LOCK.lock().unwrap();
+        let home = std::env::temp_dir().join(format!(
+            "ai-jail-seatbelt-library-caches-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        let project = home.join("project");
+        let caches = home.join("Library/Caches");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(caches.join("tool")).unwrap();
+        // Canonical like the profile: /var -> /private/var on macOS.
+        let home = std::fs::canonicalize(&home).unwrap();
+        let project = std::fs::canonicalize(&project).unwrap();
+        let caches = std::fs::canonicalize(&caches).unwrap();
+        let entry = caches.join("tool/entry");
+        std::fs::write(&entry, "cached").unwrap();
+        let _home = EnvVarGuard::set("HOME", home.as_os_str());
+
+        let config = Config {
+            command: vec!["bash".into()],
+            no_mise: Some(true),
+            private_home: Some(false),
+            ..Config::default()
+        };
+        let profile = generate_sbpl_profile(&config, &project);
+        for action in ["file-read*", "file-write*"] {
+            let rule =
+                format!("(allow {action} (subpath \"{}\"))", caches.display());
+            assert!(profile.contains(&rule), "missing {rule}:\n{profile}");
+        }
+
+        // Private home and lockdown grant neither, as before.
+        for other in [
+            Config {
+                private_home: Some(true),
+                ..config.clone()
+            },
+            Config {
+                lockdown: Some(true),
+                ..config.clone()
+            },
+        ] {
+            let other = generate_sbpl_profile(&other, &project);
+            assert!(
+                !other.contains(&format!("(subpath \"{}\")", caches.display())),
+                "~/Library/Caches must stay hidden:\n{other}"
+            );
+        }
+
+        if Path::new("/usr/bin/sandbox-exec").is_file() && !already_sandboxed()
+        {
+            assert!(
+                run_with_profile(&profile, "/bin/cat", &entry),
+                "reading a file in ~/Library/Caches must be allowed"
             );
         }
 
