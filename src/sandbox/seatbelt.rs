@@ -141,7 +141,7 @@ pub fn build(
     } else {
         None
     };
-    let profile =
+    let (profile, ssh_agent) =
         build_profile(config, project_dir, verbose, sandbox_tty, proxy_port)?;
     let launch = super::build_launch_command(config);
 
@@ -152,7 +152,13 @@ pub fn build(
     cmd.args(&launch.args);
     cmd.current_dir(project_dir);
 
-    apply_child_env(&mut cmd, config, proxy_port, codex_ps_shim.as_deref());
+    apply_child_env(
+        &mut cmd,
+        config,
+        proxy_port,
+        codex_ps_shim.as_deref(),
+        ssh_agent.as_deref(),
+    );
 
     // The profile only grants RW inside the dedicated session scratch
     // dir; TMPDIR must point there or every temp operation in the
@@ -227,6 +233,7 @@ fn apply_child_env(
     config: &Config,
     proxy_port: Option<u16>,
     codex_ps_shim: Option<&Path>,
+    ssh_agent: Option<&str>,
 ) {
     cmd.env_clear();
 
@@ -301,6 +308,13 @@ fn apply_child_env(
         cmd.env("CONTAINER_HOST", endpoint);
     }
 
+    // Match the Linux backend: --ssh forwards the host agent socket. The
+    // filtered environment above drops SSH_AUTH_SOCK, so without this the
+    // child never learns where the agent is.
+    if let Some(socket) = ssh_agent {
+        cmd.env("SSH_AUTH_SOCK", socket);
+    }
+
     // Filtered egress: force the proxy env onto the child, pointing at
     // the outer proxy's loopback TCP port. Emitted after the env_pass
     // application above: Command::env replaces earlier values, so a
@@ -326,7 +340,7 @@ pub fn dry_run(
     proxy_port: Option<u16>,
 ) -> Result<String, String> {
     // No PTY exists for a dry run, so no terminal ioctl rule is emitted.
-    let profile =
+    let (profile, _) =
         build_profile(config, project_dir, verbose, None, proxy_port)?;
     let launch = super::build_launch_command(config);
 
@@ -346,8 +360,8 @@ fn build_profile(
     verbose: bool,
     sandbox_tty: Option<&Path>,
     proxy_port: Option<u16>,
-) -> Result<String, String> {
-    let profile = generate_sbpl_profile_for_tty(
+) -> Result<(String, Option<String>), String> {
+    let (profile, ssh_agent) = generate_sbpl_profile_and_ssh_agent(
         config,
         project_dir,
         sandbox_tty,
@@ -361,7 +375,7 @@ fn build_profile(
         }
     }
 
-    Ok(profile)
+    Ok((profile, ssh_agent))
 }
 
 fn canonicalize_or_keep(p: &Path) -> PathBuf {
@@ -437,12 +451,31 @@ fn generate_sbpl_profile_filtered(
         .unwrap()
 }
 
+#[cfg(test)]
 fn generate_sbpl_profile_for_tty(
     config: &Config,
     project_dir: &Path,
     sandbox_tty: Option<&Path>,
     proxy_port: Option<u16>,
 ) -> Result<String, String> {
+    generate_sbpl_profile_and_ssh_agent(
+        config,
+        project_dir,
+        sandbox_tty,
+        proxy_port,
+    )
+    .map(|(profile, _)| profile)
+}
+
+/// The profile, plus the `SSH_AUTH_SOCK` value the child gets when the
+/// profile admits the agent socket (see [`ssh_agent_socket`]), so the
+/// launch environment and the profile always agree.
+fn generate_sbpl_profile_and_ssh_agent(
+    config: &Config,
+    project_dir: &Path,
+    sandbox_tty: Option<&Path>,
+    proxy_port: Option<u16>,
+) -> Result<(String, Option<String>), String> {
     #[cfg(not(test))]
     crate::config_store::validate_project_dir(&canonicalize_or_keep(
         project_dir,
@@ -487,22 +520,9 @@ fn generate_sbpl_profile_for_tty(
         project_dir,
     );
     deny_paths.extend(explicit_deny_paths.clone());
-    let home = super::home_dir();
-    let mut user_deny_paths: Vec<PathBuf> = config
-        .hide_dotdirs
-        .iter()
-        .map(|name| {
-            canonicalize_or_keep(
-                &home.join(format!(".{}", name.trim_start_matches('.'))),
-            )
-        })
-        .collect();
-    user_deny_paths.extend(
-        mask_patterns
-            .iter()
-            .chain(explicit_deny_paths.iter())
-            .map(|p| canonicalize_or_keep(p)),
-    );
+    let user_deny_paths =
+        user_deny_paths(config, &mask_patterns, &explicit_deny_paths);
+    let ssh_agent = ssh_agent_socket(config, &user_deny_paths);
     let writable_paths = macos_writable_paths(project_dir, config, lockdown);
     let atomic_paths = macos_atomic_write_paths(config);
     let resolved_read_paths = macos_read_paths(config, project_dir);
@@ -567,6 +587,7 @@ fn generate_sbpl_profile_for_tty(
     push_allow_pty_section(&mut profile, config);
     push_network_section(&mut profile, config, proxy_port);
     push_codex_control_socket_section(&mut profile, config);
+    push_ssh_section(&mut profile, config, ssh_agent.as_deref());
     let is_claude = config.has_harness("claude");
     push_file_read_section(
         &mut profile,
@@ -594,7 +615,7 @@ fn generate_sbpl_profile_for_tty(
         &devin_installation_paths,
     );
 
-    Ok(profile)
+    Ok((profile, ssh_agent))
 }
 
 /// Let Claude use the macOS Keychain services for its OAuth credential.
@@ -957,6 +978,46 @@ fn push_codex_control_socket_section(profile: &mut String, config: &Config) {
         "(allow network-bind (local unix-socket \
          (path-regex #\"^/private/tmp/codex-daemon-{uid}/[0-9a-f]+$\")))\n\n"
     ));
+}
+
+/// `--ssh`. OpenSSH looks up the current user before anything else and exits
+/// with "No user exists for uid N" when the directory service is denied, so
+/// allow that one service, as Codex already gets. The host agent is a Unix
+/// socket, which Seatbelt checks as `network-outbound` against the resolved
+/// path: name that one path, or the agent is unreachable whenever the network
+/// is filtered or off. When `SSH_AUTH_SOCK` is a symlink, each link on the
+/// way also needs read-metadata to be followed.
+fn push_ssh_section(
+    profile: &mut String,
+    config: &Config,
+    ssh_agent: Option<&str>,
+) {
+    if !ssh_active(config) {
+        return;
+    }
+    profile.push_str("; Host SSH (--ssh)\n");
+    profile.push_str(
+        "(allow mach-lookup \
+         (global-name \"com.apple.system.opendirectoryd.libinfo\"))\n",
+    );
+    if let Some(socket) = ssh_agent {
+        let socket = Path::new(socket);
+        for link in symlink_hops(socket) {
+            push_symlink_node_rule(profile, &link);
+        }
+        profile.push_str(&format!(
+            "(allow network-outbound (remote unix-socket (path-literal \"{}\")))\n",
+            sbpl_path(socket)
+        ));
+    }
+    profile.push('\n');
+}
+
+/// `--ssh` applies outside lockdown and browser mode, as on Linux.
+fn ssh_active(config: &Config) -> bool {
+    config.ssh_enabled()
+        && !config.lockdown_enabled()
+        && config.browser_profile().is_none()
 }
 
 /// `--macos-chromium`: the Chromium browser process registers a bootstrap
@@ -1719,6 +1780,69 @@ fn macos_docker_socket() -> Option<PathBuf> {
     // paths. Docker Desktop, Colima, and `podman machine` all place
     // their socket under $HOME rather than /var/run/docker.sock.
     super::docker_socket()
+}
+
+/// The host agent socket `--ssh` shares, as `SSH_AUTH_SOCK` names it. Same
+/// conditions as the Linux backend's `discover_ssh`: never in lockdown or
+/// browser mode, and skipped when the variable is unset or names nothing.
+/// An explicit hide, mask or deny-path on the socket, on a link leading to
+/// it, or on a directory above either still wins, as for credential grants.
+fn ssh_agent_socket(config: &Config, denied: &[PathBuf]) -> Option<String> {
+    if !ssh_active(config) {
+        return None;
+    }
+    let socket = std::env::var("SSH_AUTH_SOCK").ok()?;
+    let path = Path::new(&socket);
+    if !path.exists() {
+        return None;
+    }
+    let mut reached: Vec<PathBuf> = symlink_hops(path)
+        .iter()
+        .filter_map(|link| symlink_node_rule_path(link))
+        .collect();
+    reached.push(canonicalize_or_keep(path));
+    let hidden = reached
+        .iter()
+        .any(|p| denied.iter().any(|d| p.starts_with(d)));
+    (!hidden).then_some(socket)
+}
+
+/// Each symlink on the way from `path` to what it finally names. Capped so
+/// a link loop can't hang profile generation.
+fn symlink_hops(path: &Path) -> Vec<PathBuf> {
+    let mut hops = Vec::new();
+    let mut cur = path.to_path_buf();
+    for _ in 0..16 {
+        let Ok(target) = std::fs::read_link(&cur) else {
+            break;
+        };
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        let next = crate::config::normalize_path(
+            &canonicalize_or_keep(parent).join(target),
+        );
+        hops.push(std::mem::replace(&mut cur, next));
+    }
+    hops
+}
+
+/// Canonical paths the user hid (`hide_dotdirs`), masked or denied. These
+/// win over opt-in grants such as credential maps and the `--ssh` agent.
+fn user_deny_paths(
+    config: &Config,
+    masks: &[PathBuf],
+    denies: &[PathBuf],
+) -> Vec<PathBuf> {
+    let home = super::home_dir();
+    config
+        .hide_dotdirs
+        .iter()
+        .map(|name| home.join(format!(".{}", name.trim_start_matches('.'))))
+        .chain(masks.iter().cloned())
+        .chain(denies.iter().cloned())
+        .map(|p| canonicalize_or_keep(&p))
+        .collect()
 }
 
 fn macos_read_paths(config: &Config, project_dir: &Path) -> Vec<PathBuf> {
@@ -3359,6 +3483,218 @@ mod tests {
                 env.get(std::ffi::OsStr::new(key)).copied().flatten(),
                 Some(expected),
                 "{key}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A canonical temp dir holding a listening socket and, beside it, a
+    /// project dir, so no project grant covers the socket. The name stays
+    /// short: Darwin caps a Unix socket path at 104 bytes.
+    fn ssh_agent_fixture(
+        label: &str,
+    ) -> (PathBuf, PathBuf, PathBuf, std::os::unix::net::UnixListener) {
+        let root = std::env::temp_dir()
+            .join(format!("aj-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("project")).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let socket = root.join("agent.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        (root.clone(), root.join("project"), socket, listener)
+    }
+
+    const SSH_USER_LOOKUP: &str = "(allow mach-lookup \
+         (global-name \"com.apple.system.opendirectoryd.libinfo\"))";
+
+    fn ssh_agent_rule(socket: &Path) -> String {
+        format!(
+            "(allow network-outbound (remote unix-socket (path-literal \"{}\")))",
+            socket.display()
+        )
+    }
+
+    /// Whether `profile` lets a child connect to the Unix socket at `path`.
+    fn connects_under_profile(profile: &str, path: &Path) -> bool {
+        Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", profile, "--", "/usr/bin/nc", "-U", "-w", "1"])
+            .arg(path)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("failed to run sandbox-exec")
+            .status
+            .success()
+    }
+
+    fn can_run_live_connect_check() -> bool {
+        Path::new("/usr/bin/sandbox-exec").is_file()
+            && Path::new("/usr/bin/nc").is_file()
+            && !already_sandboxed()
+    }
+
+    #[test]
+    fn ssh_grants_the_agent_socket_and_user_lookup() {
+        let _env = ENV_LOCK.lock().unwrap();
+        let (root, project, socket, _listener) = ssh_agent_fixture("ssh");
+        let _sock = EnvVarGuard::set("SSH_AUTH_SOCK", &socket);
+        let ssh = Config {
+            command: vec!["bash".into()],
+            no_mise: Some(true),
+            ssh: Some(true),
+            ..Config::default()
+        };
+        let rule = ssh_agent_rule(&socket);
+        let child_sock = |config: &Config| {
+            build(config, &project, false, None, None)
+                .unwrap()
+                .get_envs()
+                .find(|(key, _)| *key == "SSH_AUTH_SOCK")
+                .and_then(|(_, value)| value.map(|v| v.to_os_string()))
+        };
+
+        let profile = generate_sbpl_profile(&ssh, &project);
+        assert!(profile.contains(&rule), "missing {rule}:\n{profile}");
+        assert_eq!(child_sock(&ssh).as_deref(), Some(socket.as_os_str()));
+
+        let no_ssh = Config {
+            ssh: Some(false),
+            ..ssh.clone()
+        };
+        let denied = Config {
+            deny_paths: vec![socket.clone()],
+            ..ssh.clone()
+        };
+        // (label, config, whether OpenSSH's user lookup is still allowed)
+        for (label, config, lookup) in [
+            ("no --ssh", no_ssh.clone(), false),
+            (
+                "lockdown",
+                Config {
+                    lockdown: Some(true),
+                    ..ssh.clone()
+                },
+                false,
+            ),
+            (
+                "browser",
+                Config {
+                    browser_profile: Some("soft".into()),
+                    ..ssh.clone()
+                },
+                false,
+            ),
+            ("deny-path", denied.clone(), true),
+        ] {
+            let other = generate_sbpl_profile(&config, &project);
+            assert!(!other.contains(&rule), "{label}");
+            assert_eq!(other.contains(SSH_USER_LOOKUP), lookup, "{label}");
+            assert_eq!(child_sock(&config), None, "{label}");
+        }
+        assert!(profile.contains(SSH_USER_LOOKUP));
+        {
+            let _unset = EnvVarGuard::remove("SSH_AUTH_SOCK");
+            let without_agent = generate_sbpl_profile(&ssh, &project);
+            assert!(without_agent.contains(SSH_USER_LOOKUP));
+            assert!(!without_agent.contains("remote unix-socket"));
+        }
+
+        // The default network posture is offline, so only the socket rule
+        // can let the connect through.
+        if can_run_live_connect_check() {
+            assert!(
+                connects_under_profile(&profile, &socket),
+                "--ssh must reach the agent socket under sandbox-exec"
+            );
+            for (label, config) in
+                [("no --ssh", &no_ssh), ("deny-path", &denied)]
+            {
+                assert!(
+                    !connects_under_profile(
+                        &generate_sbpl_profile(config, &project),
+                        &socket
+                    ),
+                    "{label}: the agent socket must stay closed"
+                );
+            }
+            // ssh exits with "No user exists for uid N" when the user lookup
+            // is denied. `-F /dev/null` keeps the host's ssh config out.
+            let run_ssh = |profile: &str| {
+                Command::new("/usr/bin/sandbox-exec")
+                    .args(["-p", profile, "--", "/usr/bin/ssh", "-F"])
+                    .args(["/dev/null", "-G", "example.com"])
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    .expect("failed to run sandbox-exec")
+            };
+            if Path::new("/usr/bin/ssh").is_file() {
+                let with = run_ssh(&profile);
+                assert!(
+                    with.status.success(),
+                    "ssh must start with --ssh: {}",
+                    String::from_utf8_lossy(&with.stderr)
+                );
+                let without =
+                    run_ssh(&generate_sbpl_profile(&no_ssh, &project));
+                assert!(!without.status.success());
+                assert!(
+                    String::from_utf8_lossy(&without.stderr)
+                        .contains("No user exists"),
+                    "the user lookup must stay closed without --ssh"
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn ssh_agent_socket_reached_through_symlinks() {
+        // Agents such as 1Password are often reached through a symlinked
+        // SSH_AUTH_SOCK. The connect rule matches the resolved socket, and
+        // each link on the way needs read-metadata to be followed.
+        let _env = ENV_LOCK.lock().unwrap();
+        let (root, project, socket, _listener) = ssh_agent_fixture("ssh-ln");
+        let links = root.join("l");
+        std::fs::create_dir(&links).unwrap();
+        let (outer, inner) = (links.join("a"), links.join("b"));
+        std::os::unix::fs::symlink(&socket, &inner).unwrap();
+        std::os::unix::fs::symlink("b", &outer).unwrap();
+        let _sock = EnvVarGuard::set("SSH_AUTH_SOCK", &outer);
+        let config = Config {
+            command: vec!["bash".into()],
+            no_mise: Some(true),
+            ssh: Some(true),
+            ..Config::default()
+        };
+
+        let profile = generate_sbpl_profile(&config, &project);
+        let rule = ssh_agent_rule(&socket);
+        assert!(profile.contains(&rule), "missing {rule}:\n{profile}");
+        for link in [&outer, &inner] {
+            let node = format!(
+                "(allow file-read-metadata (literal \"{}\"))",
+                link.display()
+            );
+            assert!(profile.contains(&node), "missing {node}:\n{profile}");
+        }
+
+        // A deny on the links wins even though the socket sits elsewhere.
+        let denied = Config {
+            deny_paths: vec![links.clone()],
+            ..config.clone()
+        };
+        let denied_profile = generate_sbpl_profile(&denied, &project);
+        assert!(!denied_profile.contains(&rule), "{denied_profile}");
+
+        if can_run_live_connect_check() {
+            assert!(
+                connects_under_profile(&profile, &outer),
+                "--ssh must reach the agent through its symlinks"
+            );
+            assert!(
+                !connects_under_profile(&denied_profile, &outer),
+                "a deny-path on the links must keep the agent closed"
             );
         }
 
