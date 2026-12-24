@@ -94,7 +94,9 @@ desktop approval. This is a trusted capability: only the CLI or global config
 may enable it, and `--lockdown` disables it. Decisions last only for the
 current process. The proxy resolves the hostname before prompting and dials
 only that answer set; loopback, link-local, multicast, unspecified, and cloud
-metadata addresses are always refused without prompting. Private, unique-local,
+metadata addresses (including provider metadata endpoints in unique-local,
+carrier-grade NAT, public IPv4, and NAT64-translated ranges) are always refused
+without prompting. Private, unique-local,
 and carrier-grade NAT answers are identified in the prompt and require an
 explicit approval. A missing notification helper, dismissal, timeout, or any
 prompt error fails closed for that connection. The waiting helper is closed

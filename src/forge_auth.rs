@@ -1945,40 +1945,13 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn forbidden_address(ip: IpAddr, allow_private: bool) -> bool {
-    match ip {
-        IpAddr::V4(ip) => forbidden_ipv4(ip, allow_private),
-        IpAddr::V6(ip) => {
-            if let Some(mapped) = ip.to_ipv4_mapped() {
-                return forbidden_ipv4(mapped, allow_private);
-            }
-            ip.is_loopback()
-                || ip.is_unicast_link_local()
-                || ip.is_multicast()
-                || ip.is_unspecified()
-                || ip
-                    == "fd00:ec2::254"
-                        .parse::<std::net::Ipv6Addr>()
-                        .expect("constant IPv6 address")
-                || (!allow_private && (ip.segments()[0] & 0xfe00 == 0xfc00))
+    match crate::proxy::denied_class(&ip) {
+        None => false,
+        Some(_) if allow_private && crate::proxy::is_internal_class(&ip) => {
+            false
         }
+        Some(_) => true,
     }
-}
-
-fn forbidden_ipv4(ip: std::net::Ipv4Addr, allow_private: bool) -> bool {
-    let octets = ip.octets();
-    let cgnat = octets[0] == 100 && (64..=127).contains(&octets[1]);
-    ip.is_loopback()
-        || ip.is_link_local()
-        || ip.is_multicast()
-        || ip.is_unspecified()
-        || matches!(
-            octets,
-            [100, 100, 100, 200]
-                | [192, 0, 0, 170]
-                | [192, 0, 0, 171]
-                | [192, 0, 0, 192]
-        )
-        || (!allow_private && (ip.is_private() || cgnat))
 }
 
 #[cfg(test)]
@@ -2342,8 +2315,22 @@ mod tests {
         }
         assert!(!forbidden_address("10.0.0.1".parse().unwrap(), true));
         assert!(forbidden_address("100.100.100.200".parse().unwrap(), true));
+        assert!(forbidden_address("168.63.129.16".parse().unwrap(), true));
+        assert!(forbidden_address("192.0.0.192".parse().unwrap(), true));
+        assert!(forbidden_address("fd00:ec2::254".parse().unwrap(), true));
+        assert!(forbidden_address("fd00:ec2::23".parse().unwrap(), true));
+        assert!(forbidden_address("fd20:ce::254".parse().unwrap(), true));
+        assert!(forbidden_address("fd00:c1::a9fe:a9fe".parse().unwrap(), true));
+        assert!(forbidden_address("fd00:a9fe:a9fe::1".parse().unwrap(), true));
+        assert!(forbidden_address("fd00:42::42".parse().unwrap(), true));
+        assert!(forbidden_address(
+            "64:ff9b::169.254.169.254".parse().unwrap(),
+            true
+        ));
+        assert!(forbidden_address("::10.0.0.1".parse().unwrap(), true));
         assert!(forbidden_address("127.0.0.1".parse().unwrap(), true));
         assert!(!forbidden_address("100.64.0.1".parse().unwrap(), true));
+        assert!(!forbidden_address("fd00:ec2::1".parse().unwrap(), true));
         assert!(forbidden_address("::ffff:127.0.0.1".parse().unwrap(), true));
     }
 

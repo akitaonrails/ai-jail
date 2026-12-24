@@ -1350,18 +1350,27 @@ pub(crate) fn validate_allowlist(allowlist: &[String]) -> Result<(), String> {
 /// SSRF guard: the refused class of an address, or None if dialable.
 /// The class names a range, never the specific address, so it is safe
 /// to surface and to log.
-fn denied_class(ip: &IpAddr) -> Option<&'static str> {
+pub(crate) fn denied_class(ip: &IpAddr) -> Option<&'static str> {
     match ip {
         IpAddr::V4(v4) => denied_class_v4(v4),
         IpAddr::V6(v6) => {
-            // IPv4-mapped IPv6 answers inherit the v4 rules.
+            // IPv4-mapped and RFC 6052 Well-Known Prefix NAT64 answers
+            // inherit the v4 rules.
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 return denied_class_v4(&mapped);
+            }
+            if let Some(embedded) = nat64_embedded_ipv4(v6) {
+                return denied_class_v4(&embedded);
+            }
+            if is_local_use_nat64(v6) {
+                return Some("NAT64 local-use address");
             }
             if v6.is_unspecified() {
                 Some("unspecified address")
             } else if v6.is_loopback() {
                 Some("loopback address")
+            } else if is_metadata_v6(v6) {
+                Some("cloud metadata address")
             } else if v6.is_multicast() {
                 Some("multicast address")
             } else if v6.is_unicast_link_local() {
@@ -1384,9 +1393,10 @@ fn denied_class_v4(ip: &Ipv4Addr) -> Option<&'static str> {
         Some("unspecified address")
     } else if ip.is_loopback() {
         Some("loopback address")
-    } else if *ip == Ipv4Addr::new(169, 254, 169, 254) {
-        // Cloud instance metadata; also inside link-local, but worth
-        // its own class name.
+    } else if is_metadata_v4(ip) {
+        // Must precede link-local, private, and CGNAT checks so provider
+        // metadata endpoints inside 100.64.0.0/10 or public space are never
+        // classified as grantable internal ranges.
         Some("cloud metadata address")
     } else if ip.is_link_local() {
         Some("link-local address")
@@ -1396,9 +1406,60 @@ fn denied_class_v4(ip: &Ipv4Addr) -> Option<&'static str> {
         Some("multicast address")
     } else if ip.octets()[0] == 100 && (ip.octets()[1] & 0xC0) == 64 {
         Some("carrier-grade NAT address range")
+    } else if matches!(ip.octets(), [192, 0, 0, 170 | 171]) {
+        Some("IETF protocol assignment")
     } else {
         None
     }
+}
+
+fn is_metadata_v4(ip: &Ipv4Addr) -> bool {
+    matches!(
+        ip.octets(),
+        // Standard link-local IMDS (AWS, GCP, Azure, OCI, DigitalOcean, OpenStack, etc.)
+        [169, 254, 169, 254]
+            // AWS ECS task metadata and EKS Pod Identity Agent (IPv4)
+            | [169, 254, 170, 2 | 23]
+            // Scaleway instance metadata (IPv4)
+            | [169, 254, 42, 42]
+            // Alibaba Cloud ECS metadata (inside 100.64.0.0/10 CGNAT)
+            | [100, 100, 100, 200]
+            // Azure WireServer / HostGAPlugin (public IPv4 range)
+            | [168, 63, 129, 16]
+            // Oracle Cloud Classic / OpenStack metadata (192.0.0.0/24)
+            | [192, 0, 0, 192]
+    )
+}
+
+fn is_metadata_v6(ip: &Ipv6Addr) -> bool {
+    matches!(
+        ip.segments(),
+        // AWS EC2 IMDSv2 (fd00:ec2::254) and EKS Pod Identity Agent (fd00:ec2::23)
+        [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254 | 0x0023]
+            // Google Cloud Compute Engine metadata (fd20:ce::254)
+            | [0xfd20, 0x00ce, 0, 0, 0, 0, 0, 0x0254]
+            // Oracle Cloud / OpenStack metadata (fd00:c1::a9fe:a9fe)
+            | [0xfd00, 0x00c1, 0, 0, 0, 0, 0xa9fe, 0xa9fe]
+            // Akamai / Linode metadata (fd00:a9fe:a9fe::1)
+            | [0xfd00, 0xa9fe, 0xa9fe, 0, 0, 0, 0, 0x0001]
+            // Scaleway metadata (fd00:42::42)
+            | [0xfd00, 0x0042, 0, 0, 0, 0, 0, 0x0042]
+            // Link-local IPv6 metadata (fe80::a9fe:a9fe)
+            | [0xfe80, 0, 0, 0, 0, 0, 0xa9fe, 0xa9fe]
+    )
+}
+
+fn nat64_embedded_ipv4(ip: &Ipv6Addr) -> Option<Ipv4Addr> {
+    match ip.segments() {
+        [0x0064, 0xff9b, 0, 0, 0, 0, hi, lo] => {
+            Some(Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo)))
+        }
+        _ => None,
+    }
+}
+
+fn is_local_use_nat64(ip: &Ipv6Addr) -> bool {
+    matches!(ip.segments(), [0x0064, 0xff9b, 0x0001, ..])
 }
 
 /// DNS pinning: resolve once, filter the answer set through the SSRF
@@ -1467,7 +1528,7 @@ fn dialable(
 /// Private and carrier-grade NAT ranges: the only classes a trusted grant
 /// (`allow_private_hosts` or an approved prompt) may open. Loopback,
 /// link-local, metadata, multicast, and unspecified never qualify.
-fn is_internal_class(ip: &IpAddr) -> bool {
+pub(crate) fn is_internal_class(ip: &IpAddr) -> bool {
     matches!(
         denied_class(ip),
         Some("private address range" | "carrier-grade NAT address range")
@@ -2954,7 +3015,22 @@ mod tests {
     #[test]
     fn e2e_prompt_never_offers_loopback_or_metadata() {
         let (proxy, prompt) = guarded_prompted_proxy(PromptAnswer::Allow);
-        for target in ["127.0.0.1:80", "169.254.169.254:80", "[::1]:80"] {
+        for target in [
+            "127.0.0.1:80",
+            "169.254.169.254:80",
+            "100.100.100.200:80",
+            "168.63.129.16:80",
+            "192.0.0.192:80",
+            "[::1]:80",
+            "[fd00:ec2::254]:80",
+            "[fd00:ec2::23]:80",
+            "[fd20:ce::254]:80",
+            "[fd00:c1::a9fe:a9fe]:80",
+            "[fd00:a9fe:a9fe::1]:80",
+            "[fd00:42::42]:80",
+            "[64:ff9b::169.254.169.254]:80",
+            "[64:ff9b::100.100.100.200]:80",
+        ] {
             let stream =
                 connect_and_send(proxy.port(), &connect_request(target));
             assert_eq!(
@@ -2964,6 +3040,88 @@ mod tests {
             );
         }
         assert_eq!(prompt.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn non_link_local_cloud_metadata_stays_blocked_under_public_and_private_grants()
+     {
+        let mut config = ProxyConfig::new(vec!["corp.example".into()]);
+        config.allow_private_hosts = vec!["corp.example".into()];
+
+        for allowed_control in [
+            "10.1.2.3",
+            "100.100.100.201",
+            "203.0.113.5",
+            "fd00:ec2::1",
+            "fd20:ce::1",
+            "64:ff9b::203.0.113.5",
+            "64:ff9b::10.1.2.3",
+        ] {
+            let ip: IpAddr = allowed_control.parse().unwrap();
+            assert!(
+                dialable(
+                    "sub.corp.example",
+                    &SocketAddr::from((ip, 80)),
+                    &config,
+                    true
+                ),
+                "control {allowed_control} should remain dialable under private grant"
+            );
+        }
+        // Without a private grant, NAT64-wrapped RFC 1918 is denied while
+        // NAT64-wrapped public IPv4 remains allowed.
+        let public_only = ProxyConfig::new(vec!["corp.example".into()]);
+        assert!(dialable(
+            "sub.corp.example",
+            &SocketAddr::from((
+                "64:ff9b::203.0.113.5".parse::<IpAddr>().unwrap(),
+                443
+            )),
+            &public_only,
+            false
+        ));
+        assert!(!dialable(
+            "sub.corp.example",
+            &SocketAddr::from((
+                "64:ff9b::10.1.2.3".parse::<IpAddr>().unwrap(),
+                443
+            )),
+            &public_only,
+            false
+        ));
+
+        for metadata_or_translation in [
+            "169.254.169.254",
+            "169.254.170.2",
+            "169.254.170.23",
+            "169.254.42.42",
+            "100.100.100.200",
+            "168.63.129.16",
+            "192.0.0.192",
+            "fd00:ec2::254",
+            "fd00:ec2::23",
+            "fd20:ce::254",
+            "fd00:c1::a9fe:a9fe",
+            "fd00:a9fe:a9fe::1",
+            "fd00:42::42",
+            "fe80::a9fe:a9fe",
+            "::ffff:100.100.100.200",
+            "::ffff:168.63.129.16",
+            "::ffff:192.0.0.192",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b::100.100.100.200",
+            "64:ff9b::168.63.129.16",
+            "64:ff9b::192.0.0.192",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b:1::1",
+        ] {
+            let ip: IpAddr = metadata_or_translation.parse().unwrap();
+            let endpoint = SocketAddr::from((ip, 80));
+            assert!(
+                !dialable("sub.corp.example", &endpoint, &config, true),
+                "{metadata_or_translation} must be refused under public, private, and prompt grants"
+            );
+        }
     }
 
     #[test]
