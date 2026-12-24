@@ -170,10 +170,13 @@ file (advanced)` for users who intentionally want to edit TOML directly;
 
 The broad compatibility choices remain clearly OPEN:
 
-- Full host SSH shares `~/.ssh` and the ambient agent at `SSH_AUTH_SOCK`.
-  Agent signing, such as for SSH-signed commits, works even when the network
-  is filtered or off. On macOS it also lets the jail look up local and
-  directory user and group records, which `ssh` needs to start.
+- Full host SSH shares `~/.ssh` and the ambient agent. On macOS, the agent
+  grant uses the resolved Unix socket from `SSH_AUTH_SOCK` even with filtered
+  or offline networking, and permits `com.apple.system.opendirectoryd.libinfo`
+  so OpenSSH tools can resolve the current user (which also lets jailed
+  processes read local and directory user and group records). Explicit path
+  restrictions can suppress the socket grant, and lockdown or browser mode
+  disables both.
 - Full host GitHub access shares the active host `gh` token.
 - Host container-engine access controls the selected Docker or Podman daemon.
   It can mount host paths and is effectively the daemon owner's full authority.
