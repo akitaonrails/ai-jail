@@ -565,16 +565,17 @@ edit `.git/hooks/`, `.git/config`, or `.gitmodules`. Enable `Protect .git hooks
 & config` in **Additional capabilities**, pass `--protect-git-metadata`, or set
 `protect_git_metadata = true` in `~/.config/ai-jail/config.toml` (or in project
 constraints) to deny writes to `.git/hooks`, `.git/config`, `config.worktree`,
-and `.gitmodules` (plus linked-worktree metadata under `--worktree`) while
-keeping `.git/objects`, `.git/refs`, `HEAD`, and `index` writable for normal
-commits. Pass `--no-protect-git-metadata` on the CLI (or
-`protect_git_metadata = false` in trusted config) to turn it off for a trusted
-maintenance session; untrusted project policy can enable the restriction, never
-disable a global `protect_git_metadata = true`. On macOS, Seatbelt regex rules
-also cover absent paths and close the `.git` rename bypass; on Linux, read-only
-bind mounts stop in-place edits and file replacement, though a process with
-project-root write access can still rename `.git` and create a new one (use
-`--ro-map .git` or `--lockdown` when untrusted code must not touch `.git` at all).
+`.git/commondir`, linked-worktree `.git` pointer files, and `.gitmodules` (plus
+linked-worktree metadata under `--worktree`) while keeping `.git/objects`,
+`.git/refs`, `HEAD`, and `index` writable for normal commits. Pass
+`--no-protect-git-metadata` on the CLI (or `protect_git_metadata = false` in
+trusted config) to turn it off for a trusted maintenance session; untrusted
+project policy can enable the restriction, never disable a global
+`protect_git_metadata = true`. On macOS, Seatbelt regex rules also cover absent
+paths, worktree `.git` files, and `.git` renames; on Linux, read-only bind
+mounts and a mountpoint pin on `.git` block in-place edits, file replacement,
+and renaming `.git` in existing repositories (use `--map .git` or `--lockdown`
+when untrusted code must not write anywhere inside `.git`).
 
 ## Linked worktrees
 

@@ -561,12 +561,14 @@ and commit changes. Pass `--protect-git-metadata` (or set
 `protect_git_metadata = true` in `~/.config/ai-jail/config.toml`, or enable
 `Protect .git hooks & config` in **Additional capabilities**; override for a
 trusted maintenance launch with `--no-protect-git-metadata`) to deny writes to
-`.git/hooks`, `.git/config`, `config.worktree`, and `.gitmodules` while keeping
-objects, refs, and the index writable for commits. Untrusted project policy can
-turn this restriction on, never off. On macOS, Seatbelt path regexes also cover
-absent files and `.git` directory renames; on Linux, read-only bind mounts
-block in-place edits and replacement over the mounted paths (use `--ro-map .git`
-or `--lockdown` when untrusted code must not rename `.git`).
+`.git/hooks`, `.git/config`, `config.worktree`, `.git/commondir`, linked-worktree
+`.git` pointer files, and `.gitmodules` while keeping objects, refs, and the
+index writable for commits. Untrusted project policy can turn this restriction
+on, never off. On macOS, Seatbelt path regexes cover absent files, worktree
+`.git` files, and `.git` directory renames; on Linux, read-only bind mounts and
+a mountpoint pin on `.git` block in-place edits, file replacement, and renaming
+`.git` in existing repositories (use `--map .git` or `--lockdown` when
+untrusted code must not write anywhere inside `.git`).
 
 ### Dev toolchains
 

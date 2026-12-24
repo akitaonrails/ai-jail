@@ -2775,7 +2775,7 @@ pub(crate) fn render_effective_access_with_forge(
     }
     if config.protect_git_metadata_enabled() {
         lines.push(
-            "Git metadata protection: ENABLED (.git/hooks, .git/config, and .gitmodules write-protected)".into(),
+            "Git metadata protection: ENABLED (.git/hooks, .git/config, .git/commondir, worktree .git pointers, and .gitmodules write-protected)".into(),
         );
     }
     lines.extend([

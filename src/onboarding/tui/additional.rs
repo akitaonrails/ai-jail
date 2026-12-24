@@ -207,7 +207,7 @@ impl Capability {
                 "Restricts\nRemoves optional host integration and keeps writable access narrow.\n\nNote\nThis can override other enabled choices. The resulting state remains visible in this screen."
             }
             Self::ProtectGitMetadata => {
-                "Restricts\nBlocks writes to .git/hooks, .git/config, and .gitmodules inside the writable project while keeping commits working.\n\nNote\nmacOS blocks path creation and .git renames; Linux read-only binds protect in-place edits and file replacement, though a process can still rename .git."
+                "Restricts\nBlocks writes to .git/hooks, .git/config, .git/commondir, worktree .git pointers, and .gitmodules inside the writable project while keeping commits working.\n\nNote\nBoth macOS rules and Linux mount pins also block renaming or replacing .git in existing repositories."
             }
             Self::SystemdUser => {
                 "Allows\nRequests to your host systemd user manager.\n\nRisk\nThe harness may start or change services as your host user."
@@ -488,8 +488,13 @@ mod tests {
         assert_eq!(choice.risk(), Risk::Allowed);
         assert!(!choice.enabled(&AdditionalSelection::default()));
         let detail = choice.detail();
-        for boundary in [".git/hooks", ".git/config", ".gitmodules", "commits"]
-        {
+        for boundary in [
+            ".git/hooks",
+            ".git/config",
+            ".git/commondir",
+            ".gitmodules",
+            "commits",
+        ] {
             assert!(
                 detail.contains(boundary),
                 "{boundary} missing from {detail}"

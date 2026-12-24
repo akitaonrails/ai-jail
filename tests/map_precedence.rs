@@ -153,12 +153,153 @@ fn protect_git_metadata_blocks_hook_config_and_gitmodules_writes_while_allowing_
         !run("echo pwn >> .gitmodules").status.success(),
         "modifying .gitmodules must fail under --protect-git-metadata"
     );
+    assert!(
+        !run("echo ../evil > .git/commondir").status.success(),
+        "writing .git/commondir must fail under --protect-git-metadata"
+    );
+    assert!(
+        !run("mv .git .git.old").status.success(),
+        "renaming .git must fail under --protect-git-metadata"
+    );
     assert_ok(&run(
-        "echo ok > .git/objects/probe && echo src > tracked.txt && cat .git/config >/dev/null",
+        "echo ok > .git/objects/probe && echo idx > .git/index.lock && mv .git/index.lock .git/index && echo src > tracked.txt && cat .git/config >/dev/null",
     ));
     assert!(project.join("tracked.txt").is_file());
+    assert_eq!(
+        std::fs::read_to_string(project.join(".git/commondir")).unwrap(),
+        "./\n"
+    );
+
+    // Combining `--protect-git-metadata` with `--map .git` must keep `.git`
+    // completely read-only (git_dir_pin sits before extra_inside).
+    let ro_git = {
+        let _lock = SANDBOX_RUN_LOCK.lock().unwrap();
+        Command::new(ai_jail())
+            .args([
+                "--clean",
+                "--no-mise",
+                "--no-toolchains",
+                "--no-agent-state",
+                "--no-network",
+                "--no-save-config",
+                "--no-status-bar",
+                "--exec",
+                "--protect-git-metadata",
+                "--map",
+                ".git",
+                "/bin/sh",
+                "-c",
+                "echo nope > .git/objects/ro-probe",
+            ])
+            .current_dir(&project)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &xdg)
+            .output()
+            .expect("failed to run ai-jail")
+    };
+    assert!(
+        !ro_git.status.success(),
+        "--map .git must stay read-only when combined with --protect-git-metadata"
+    );
+
+    // Linked-worktree checkout: regular `.git` pointer file must be write- and
+    // rename-protected both with and without `--worktree`, and worktree
+    // `commondir` must stay read-only under `--worktree`.
+    let wt_meta = project.join(".git/worktrees/wt1");
+    let wt_dir = root.join("wt1");
+    std::fs::create_dir_all(&wt_meta).unwrap();
+    std::fs::create_dir_all(&wt_dir).unwrap();
+    let pointer = format!("gitdir: {}\n", wt_meta.display());
+    std::fs::write(wt_dir.join(".git"), &pointer).unwrap();
+    std::fs::write(
+        wt_meta.join("gitdir"),
+        format!("{}\n", wt_dir.join(".git").display()),
+    )
+    .unwrap();
+    std::fs::write(wt_meta.join("commondir"), "../..\n").unwrap();
+
+    for extra_flag in [None, Some("--worktree")] {
+        for attempt in [
+            "echo 'gitdir: evil' > .git",
+            "rm -f .git",
+            "mv .git .git.old",
+        ] {
+            let _lock = SANDBOX_RUN_LOCK.lock().unwrap();
+            let mut cmd = Command::new(ai_jail());
+            cmd.args([
+                "--clean",
+                "--no-mise",
+                "--no-toolchains",
+                "--no-agent-state",
+                "--no-network",
+                "--no-save-config",
+                "--no-status-bar",
+                "--exec",
+                "--protect-git-metadata",
+            ]);
+            if let Some(flag) = extra_flag {
+                cmd.arg(flag);
+            }
+            let out = cmd
+                .args(["/bin/sh", "-c", attempt])
+                .current_dir(&wt_dir)
+                .env("HOME", &home)
+                .env("XDG_CONFIG_HOME", &xdg)
+                .output()
+                .expect("failed to run ai-jail in linked worktree");
+            assert!(
+                !out.status.success(),
+                "{attempt:?} (extra={extra_flag:?}) must fail under --protect-git-metadata"
+            );
+            assert_eq!(
+                std::fs::read_to_string(wt_dir.join(".git")).unwrap(),
+                pointer
+            );
+        }
+    }
+
+    let redirect_wt_commondir = {
+        let _lock = SANDBOX_RUN_LOCK.lock().unwrap();
+        let target = format!(
+            "echo ../evil > {}",
+            super_shell_quote(&wt_meta.join("commondir"))
+        );
+        Command::new(ai_jail())
+            .args([
+                "--clean",
+                "--no-mise",
+                "--no-toolchains",
+                "--no-agent-state",
+                "--no-network",
+                "--no-save-config",
+                "--no-status-bar",
+                "--exec",
+                "--protect-git-metadata",
+                "--worktree",
+                "/bin/sh",
+                "-c",
+                &target,
+            ])
+            .current_dir(&wt_dir)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &xdg)
+            .output()
+            .expect("failed to run ai-jail")
+    };
+    assert!(
+        !redirect_wt_commondir.status.success(),
+        "rewriting worktree commondir must fail under --protect-git-metadata --worktree"
+    );
+    assert_eq!(
+        std::fs::read_to_string(wt_meta.join("commondir")).unwrap(),
+        "../..\n"
+    );
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+fn super_shell_quote(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
 }
 
 #[test]

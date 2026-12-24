@@ -142,9 +142,10 @@ The interface is dense, restrained, and optimized for careful review.
 - `Protect .git hooks & config` is an ALLOWED, default-off Additional
   restriction (`--protect-git-metadata` / `--no-protect-git-metadata`,
   `protect_git_metadata = true`) that blocks writes to `.git/hooks`,
-  `.git/config`, and `.gitmodules` inside the writable project while keeping
-  normal commits working. Leaving it unchecked in onboarding does not override
-  a global `protect_git_metadata = true` policy; when active, the complete
+  `.git/config`, `.git/commondir`, linked-worktree `.git` pointer files, and
+  `.gitmodules` inside the writable project while keeping normal commits
+  working. Leaving it unchecked in onboarding does not override a global
+  `protect_git_metadata = true` policy; when active, the complete
   effective-access review reports `Git metadata protection: ENABLED`.
 
 The Linux GPU devices choice covers WSL2's `/dev/dxg` under the same grant

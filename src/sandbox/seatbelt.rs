@@ -1356,11 +1356,12 @@ fn push_file_write_section(
     profile.push('\n');
 }
 
-/// Opt-in write protection (`--protect-git-metadata`) for `.git/hooks`,
-/// `.git/config`, `config.worktree`, and `.gitmodules` inside the writable
-/// project (and any validated linked-worktree metadata directories when
-/// `--worktree` is active). Uses SBPL path regexes so not-yet-created files
-/// and a `.git` rename-and-recreate inside the project remain covered.
+/// Opt-in write protection (`--protect-git-metadata`) for `.git`,
+/// `.git/commondir`, `.git/hooks`, `.git/config`, `config.worktree`, and
+/// `.gitmodules` inside the writable project (and any validated
+/// linked-worktree metadata directories when `--worktree` is active). Uses
+/// SBPL path regexes so not-yet-created files, linked-worktree `.git` pointer
+/// files, and `.git` directory renames inside the project remain covered.
 fn push_git_metadata_write_denies(
     profile: &mut String,
     config: &Config,
@@ -1376,7 +1377,9 @@ fn push_git_metadata_write_denies(
     profile
         .push_str("; Git metadata write protection (--protect-git-metadata)\n");
     profile.push_str(&format!(
-        "(deny file-write*\n  {}\n  {}\n  {})\n",
+        "(deny file-write*\n  {}\n  {}\n  {}\n  {}\n  {})\n",
+        sbpl_regex(&format!("^{proj}/(.*/)?\\.git$")),
+        sbpl_regex(&format!("^{proj}/(.*/)?\\.git/commondir$")),
         sbpl_regex(&format!("^{proj}/(.*/)?\\.git/hooks(/.*)?$")),
         sbpl_regex(&format!("^{proj}/(.*/)?\\.git/config(\\.worktree)?$")),
         sbpl_regex(&format!("^{proj}/(.*/)?\\.gitmodules$")),
@@ -1389,7 +1392,8 @@ fn push_git_metadata_write_denies(
             let wt = sbpl_regex_escape(canonical_wt.to_string_lossy().as_ref());
             let wt = wt.trim_end_matches('/');
             profile.push_str(&format!(
-                "(deny file-write*\n  {}\n  {})\n",
+                "(deny file-write*\n  {}\n  {}\n  {})\n",
+                sbpl_regex(&format!("^{wt}/commondir$")),
                 sbpl_regex(&format!("^{wt}/hooks(/.*)?$")),
                 sbpl_regex(&format!("^{wt}/config(\\.worktree)?$")),
             ));
@@ -4115,6 +4119,24 @@ mod tests {
             .expect("git metadata protection section");
         assert!(deny_at > allow_at);
 
+        let proj_regex =
+            sbpl_regex_escape(canonical.to_string_lossy().as_ref());
+        let proj_regex = proj_regex.trim_end_matches('/');
+        for expected in [
+            sbpl_regex(&format!("^{proj_regex}/(.*/)?\\.git$")),
+            sbpl_regex(&format!("^{proj_regex}/(.*/)?\\.git/commondir$")),
+            sbpl_regex(&format!("^{proj_regex}/(.*/)?\\.git/hooks(/.*)?$")),
+            sbpl_regex(&format!(
+                "^{proj_regex}/(.*/)?\\.git/config(\\.worktree)?$"
+            )),
+            sbpl_regex(&format!("^{proj_regex}/(.*/)?\\.gitmodules$")),
+        ] {
+            assert!(
+                profile.contains(&expected),
+                "missing {expected} in:\n{profile}"
+            );
+        }
+
         if Path::new("/usr/bin/sandbox-exec").is_file() && !already_sandboxed()
         {
             let output = Command::new("/usr/bin/sandbox-exec")
@@ -4128,12 +4150,12 @@ mod tests {
                      if (printf x > .git/hooks/pre-commit) 2>/dev/null; then exit 10; fi; \
                      if (printf x >> .git/config) 2>/dev/null; then exit 11; fi; \
                      if (printf x > .gitmodules) 2>/dev/null; then exit 12; fi; \
+                     if (printf '../evil\\n' > .git/commondir) 2>/dev/null; then exit 13; fi; \
+                     if /bin/mv .git .git.bak 2>/dev/null; then exit 14; fi; \
                      printf blob > .git/objects/probe; \
-                     /bin/cat .git/config >/dev/null; \
-                     /bin/mv .git .git.bak; \
-                     /bin/mkdir .git; \
-                     if /bin/mkdir .git/hooks 2>/dev/null; then exit 13; fi; \
-                     if (printf x > .git/config) 2>/dev/null; then exit 14; fi",
+                     printf idx > .git/index.lock; \
+                     /bin/mv .git/index.lock .git/index; \
+                     /bin/cat .git/config >/dev/null",
                 ])
                 .current_dir(&canonical)
                 .output()
@@ -4144,20 +4166,65 @@ mod tests {
                 output.status,
                 String::from_utf8_lossy(&output.stderr)
             );
-            assert!(!canonical.join(".git/hooks").exists());
-            assert!(!canonical.join(".git/config").exists());
+            assert!(!canonical.join(".git/hooks/pre-commit").exists());
+            assert!(!canonical.join(".git/commondir").exists());
             assert!(!canonical.join(".gitmodules").exists());
+            assert!(!canonical.join(".git.bak").exists());
             assert_eq!(
-                std::fs::read_to_string(canonical.join(".git.bak/config"))
-                    .unwrap(),
+                std::fs::read_to_string(canonical.join(".git/config")).unwrap(),
                 "[core]\n"
             );
             assert_eq!(
-                std::fs::read_to_string(
-                    canonical.join(".git.bak/objects/probe")
-                )
-                .unwrap(),
+                std::fs::read_to_string(canonical.join(".git/objects/probe"))
+                    .unwrap(),
                 "blob"
+            );
+            assert_eq!(
+                std::fs::read_to_string(canonical.join(".git/index")).unwrap(),
+                "idx"
+            );
+
+            // Linked-worktree checkout: regular `.git` pointer file cannot be
+            // overwritten, unlinked, or renamed even without `--worktree`.
+            let wt = root.join("linked-wt");
+            std::fs::create_dir_all(&wt).unwrap();
+            let wt_canonical = std::fs::canonicalize(&wt).unwrap();
+            let pointer = format!(
+                "gitdir: {}\n",
+                canonical.join(".git/worktrees/linked-wt").display()
+            );
+            std::fs::write(wt_canonical.join(".git"), &pointer).unwrap();
+            let wt_profile = generate_sbpl_profile(&config, &wt_canonical);
+            let wt_output = Command::new("/usr/bin/sandbox-exec")
+                .args([
+                    "-p",
+                    &wt_profile,
+                    "--",
+                    "/bin/sh",
+                    "-c",
+                    "set -eu; \
+                     if (printf 'gitdir: evil\\n' > .git) 2>/dev/null; then exit 20; fi; \
+                     if /bin/rm .git 2>/dev/null; then exit 21; fi; \
+                     if /bin/mv .git .git.old 2>/dev/null; then exit 22; fi; \
+                     printf ok > tracked.txt",
+                ])
+                .current_dir(&wt_canonical)
+                .output()
+                .expect("sandbox-exec");
+            assert!(
+                wt_output.status.success(),
+                "status={:?}, stderr={}",
+                wt_output.status,
+                String::from_utf8_lossy(&wt_output.stderr)
+            );
+            assert_eq!(
+                std::fs::read_to_string(wt_canonical.join(".git")).unwrap(),
+                pointer
+            );
+            assert_eq!(
+                std::fs::read_to_string(wt_canonical.join("tracked.txt"))
+                    .unwrap(),
+                "ok"
             );
         }
 
