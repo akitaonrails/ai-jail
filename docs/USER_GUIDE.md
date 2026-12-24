@@ -170,7 +170,10 @@ file (advanced)` for users who intentionally want to edit TOML directly;
 
 The broad compatibility choices remain clearly OPEN:
 
-- Full host SSH shares `~/.ssh` and the ambient agent.
+- Full host SSH shares `~/.ssh` and the ambient agent. On macOS, the agent
+  grant uses the resolved Unix socket from `SSH_AUTH_SOCK` even with filtered
+  or offline networking. Explicit path restrictions can suppress the grant.
+  Some OpenSSH commands also require the macOS directory service.
 - Full host GitHub access shares the active host `gh` token.
 - Host container-engine access controls the selected Docker or Podman daemon.
   It can mount host paths and is effectively the daemon owner's full authority.
