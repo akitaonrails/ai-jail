@@ -391,6 +391,8 @@ pub(super) struct App<'a> {
     pub(super) profile_path: String,
     /// Set only when the policy root differs from the launch directory.
     pub(super) policy_root: Option<String>,
+    /// Set only when `--profile NAME` was supplied for this launch.
+    pub(super) named_profile: Option<String>,
     pub(super) screen: Screen,
     pub(super) wrapper: Option<WrapperReview>,
     pub(super) directory: Option<DirectoryBrowser>,
@@ -445,6 +447,7 @@ impl<'a> App<'a> {
             project,
             profile_path: "[external profile path unavailable]".into(),
             policy_root: None,
+            named_profile: None,
             screen: if wrapper.is_some() {
                 Screen::WrapperRequests
             } else {
@@ -1052,10 +1055,11 @@ impl<'a> App<'a> {
 
     fn apply_preset(&mut self, preset: AccessPreset) {
         *self.selection = Selection::default();
-        self.selection.additional.explicit = true;
         self.approved_wrapper_requests.clear();
         match preset {
-            AccessPreset::FullyClosed => {}
+            AccessPreset::FullyClosed => {
+                self.selection.additional.explicit = true;
+            }
             AccessPreset::Developer => {
                 self.selection.api_access =
                     !api_hosts(&self.harness).is_empty();
@@ -1843,7 +1847,6 @@ impl<'a> App<'a> {
                     Screen::DirectoryPicker { writable: false }
                 }
                 CapabilityId::Additional => {
-                    self.selection.additional.explicit = true;
                     self.additional = Some(AdditionalState::new());
                     Screen::Additional
                 }
@@ -1957,6 +1960,7 @@ impl<'a> App<'a> {
                 mut dialog,
             } => match dialog.handle_key(code) {
                 DialogAction::Confirm => {
+                    self.selection.additional.explicit = true;
                     capability.set(&mut self.selection.additional, true);
                     self.feedback = "OPEN grant enabled.".into();
                 }
@@ -2029,6 +2033,7 @@ impl<'a> App<'a> {
             KeyCode::Enter | KeyCode::Char(' ') => {
                 let capability = state.selected();
                 if capability.enabled(&self.selection.additional) {
+                    self.selection.additional.explicit = true;
                     capability.set(&mut self.selection.additional, false);
                     state.feedback = "Grant disabled.".into();
                 } else if capability.risk() == Risk::Open {
@@ -2044,6 +2049,7 @@ impl<'a> App<'a> {
                         ),
                     });
                 } else {
+                    self.selection.additional.explicit = true;
                     capability.set(&mut self.selection.additional, true);
                     state.feedback = "Grant enabled.".into();
                 }

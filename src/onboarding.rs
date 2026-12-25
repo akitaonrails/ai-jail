@@ -113,6 +113,42 @@ impl AdditionalSelection {
             || self.audit_log
     }
 
+    fn has_saved_choices(config: &Config) -> bool {
+        config.private_home.is_some()
+            || config.lockdown.is_some()
+            || config.protect_git_metadata.is_some()
+            || config.systemd_user.is_some()
+            || config.no_gpu.is_some()
+            || config.tailscale.is_some()
+            || config.no_display.is_some()
+            || config.audio.is_some()
+            || config.kvm.is_some()
+            || config.x11.is_some()
+            || config.host_shm.is_some()
+            || config.terminal_passthrough.is_some()
+            || config.terminal_appearance.is_some()
+            || config.aws.is_some()
+            || config.kube.is_some()
+            || config.gcloud.is_some()
+            || config.docker_config.is_some()
+            || config.macos_host_ipc.is_some()
+            || config.macos_chromium.is_some()
+            || config.macos_trustd.is_some()
+            || config.macos_pasteboard.is_some()
+            || config.allow_pty.is_some()
+            || config.allow_loopback_listen.is_some()
+            || config.inherit_env.is_some()
+            || config.no_worktree.is_some()
+            || config.pictures.is_some()
+            || config.audit_log.is_some()
+    }
+
+    fn from_project_grants(config: &Config) -> Self {
+        let mut selection = Self::from_config(config);
+        selection.explicit = Self::has_saved_choices(config);
+        selection
+    }
+
     fn from_config(config: &Config) -> Self {
         Self {
             explicit: true,
@@ -343,7 +379,7 @@ impl Selection {
             forward_ports: config.forward_ports.clone(),
             publish_ports: config.publish_ports.clone(),
             restricted_ssh: restricted_ssh.cloned(),
-            additional: AdditionalSelection::from_config(config),
+            additional: AdditionalSelection::from_project_grants(config),
         }
     }
 
@@ -1168,6 +1204,7 @@ fn plain_header(
     harness: &str,
     project: &Path,
     policy_root: Option<&Path>,
+    named_profile: Option<&str>,
 ) -> Result<String, String> {
     let mut header = format!(
         "\nConfigure {harness} for this project\n\nProject: {}\n",
@@ -1178,6 +1215,12 @@ fn plain_header(
             "Policy:  {} \u{b7} {}\n",
             safe_path(root)?,
             messages::POLICY_SHARED
+        ));
+    }
+    if let Some(profile) = named_profile {
+        header.push_str(&format!(
+            "Profile: {} \u{b7} trusted global layer for this launch (not saved to project)\n",
+            escape_control_bytes(profile)
         ));
     }
     Ok(header)
@@ -1209,7 +1252,11 @@ pub(crate) fn run(
         effective.cli.harnesses.clone()
     };
     let policy_root = shared_policy_root(project, effective.store);
-    eprintln!("{}", plain_header(harness, project, policy_root)?);
+    let named_profile = effective.cli.profile.as_deref();
+    eprintln!(
+        "{}",
+        plain_header(harness, project, policy_root, named_profile)?
+    );
     eprintln!("{}\n", messages::INTRO);
     if std::env::var_os("TERM").is_some_and(|value| value == "dumb") {
         let approved_wrapper_requests = review_wrapper_requests(
@@ -1240,6 +1287,7 @@ pub(crate) fn run(
             recommended_baseline: use_recommended_defaults,
             profile_path: &effective.store.project,
             policy_root,
+            named_profile,
             external_network_conflicts: external_network_conflicts(&effective),
         },
         |current, approved| {
@@ -3623,10 +3671,58 @@ mod tests {
         assert!(!selection.ssh);
         assert!(!selection.github);
         assert!(!selection.container_engine);
-        assert!(selection.additional.explicit);
+        assert!(!selection.additional.explicit);
         assert!(!selection.additional.any_enabled());
         assert!(selection.ro_dirs.is_empty());
         assert!(selection.rw_dirs.is_empty());
+
+        let reviewed_constraint = Selection::from_project_grants(
+            &Config {
+                audio: Some(false),
+                ..Config::default()
+            },
+            "claude",
+            &[],
+            None,
+        );
+        assert!(reviewed_constraint.additional.explicit);
+        assert!(!reviewed_constraint.additional.audio);
+    }
+
+    #[test]
+    fn unreviewed_first_run_additional_choices_preserve_named_profile_grants() {
+        let first_run =
+            initial_selection(&Config::default(), "omp", &[], None, true);
+        assert!(!first_run.additional.explicit);
+        let proposed = first_run.grants("omp");
+        assert!(proposed.audio.is_none());
+        assert!(proposed.terminal_passthrough.is_none());
+
+        let profile_layer = Config {
+            network: Some(true),
+            audio: Some(true),
+            terminal_passthrough: Some(true),
+            agent_state: Some(true),
+            ..Config::default()
+        };
+        let cli = crate::cli::CliArgs {
+            profile: Some("mine".into()),
+            command: vec!["omp".into()],
+            ..crate::cli::CliArgs::default()
+        };
+        let effective = crate::build_onboarding_effective(
+            profile_layer,
+            proposed,
+            &cli,
+            Config::default(),
+            Path::new("/work/project"),
+            false,
+        )
+        .unwrap();
+        assert!(effective.network_enabled());
+        assert!(effective.audio_enabled());
+        assert!(effective.terminal_passthrough_enabled());
+        assert!(effective.agent_state_enabled());
     }
 
     #[test]
@@ -4237,13 +4333,18 @@ mod tests {
             "claude",
             Path::new("/work/wt"),
             Some(Path::new("/work/main")),
+            Some("mine"),
         )
         .unwrap();
         assert!(shared.contains("/work/main"));
         assert!(shared.contains("shared with its linked worktrees"));
+        assert!(shared.contains("Profile: mine"));
+        assert!(shared.contains("trusted global layer"));
         assert!(!shared.contains("AJ-"));
-        let own = plain_header("claude", Path::new("/work/wt"), None).unwrap();
+        let own =
+            plain_header("claude", Path::new("/work/wt"), None, None).unwrap();
         assert!(!own.contains("Policy"));
+        assert!(!own.contains("Profile"));
     }
 
     #[test]

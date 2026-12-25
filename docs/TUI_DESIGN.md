@@ -245,9 +245,13 @@ must still appear in the final `Complete effective access` review.
   by hand in the global file and onboarding only edits per-project grants;
   offering it there would let the onboarding screen select trusted authority
   it cannot show in full. It is unrelated to the onboarding access profile
-  (the per-project grants these screens edit). The review shows
-  `Named profile: profile=NAME (a trusted global layer)`, and every field it
-  widens is printed as a `profile=NAME widens=FIELD` line before the launch.
+  (the per-project grants these screens edit). When `--profile NAME` is passed
+  to an onboarding run, the header notes `Profile  NAME` as an active trusted
+  global layer that is not saved to the project, and unreviewed Additional
+  capabilities leave that layer's grants intact unless explicitly constrained.
+  The final review shows `Named profile: profile=NAME (a trusted global layer)`,
+  and every field it widens is printed as a `profile=NAME widens=FIELD` line
+  before the launch.
 - `--cpus LIST` and `cpus`: the CPU set, locked by seccomp, Linux only. The
   review shows it as `cpus=LIST`.
 - `--claude-dir PATH` and `claude_dir`: an explicit Claude config directory

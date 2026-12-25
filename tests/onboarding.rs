@@ -1208,3 +1208,187 @@ fn saved_developer_baseline_allows_one_off_cli_network_override() {
     assert_eq!(fs::read_to_string(policy_path).unwrap(), saved_policy);
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn first_run_onboarding_with_named_profile_shows_profile_and_preserves_additional_grants()
+ {
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("onboarding-named-profile-{}", std::process::id()));
+    let project = root.join("project");
+    let home = root.join("home");
+    let xdg = root.join("xdg");
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&project).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    let store = xdg.join("ai-jail");
+    fs::create_dir_all(&store).unwrap();
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o700)).unwrap();
+    let global = store.join("config.toml");
+    fs::write(
+        &global,
+        "[profiles.mine]\nprofile_version = 1\nnetwork = true\naudio = true\nterminal_passthrough = true\nagent_state = true\n",
+    )
+    .unwrap();
+    fs::set_permissions(&global, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let window = nix::pty::Winsize {
+        ws_row: 32,
+        ws_col: 120,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let pty = nix::pty::openpty(Some(&window), None).unwrap();
+    let slave_fd = pty.slave.as_raw_fd();
+    let mut command = Command::new(common::ai_jail());
+    command
+        .args(["--profile", "mine", "configure", "omp"])
+        .current_dir(&project)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env("NO_COLOR", "")
+        .env("TERM", "xterm");
+    unsafe {
+        command.stdin(slave_stdio(slave_fd));
+        command.stdout(slave_stdio(slave_fd));
+        command.stderr(slave_stdio(slave_fd));
+    }
+    use std::os::unix::process::CommandExt;
+    unsafe {
+        command.pre_exec(move || {
+            nix::libc::setsid();
+            nix::libc::ioctl(slave_fd, nix::libc::TIOCSCTTY as _, 0);
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().unwrap();
+    drop(pty.slave);
+    let reader_fd = unsafe { nix::libc::dup(pty.master.as_raw_fd()) };
+    assert!(reader_fd >= 0);
+    let transcript = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let reader_transcript = transcript.clone();
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reader_done = done.clone();
+    let reader = std::thread::spawn(move || {
+        use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+        use std::os::fd::BorrowedFd;
+        use std::sync::atomic::Ordering;
+        let reader = unsafe { std::os::fd::OwnedFd::from_raw_fd(reader_fd) };
+        let mut buffer = [0u8; 8192];
+        loop {
+            let borrowed =
+                unsafe { BorrowedFd::borrow_raw(reader.as_raw_fd()) };
+            let mut poll_fds = [PollFd::new(borrowed, PollFlags::POLLIN)];
+            if poll(&mut poll_fds, PollTimeout::from(100u16)).unwrap_or(0) == 0
+            {
+                if reader_done.load(Ordering::SeqCst) {
+                    break;
+                }
+                continue;
+            }
+            match nix::unistd::read(reader.as_raw_fd(), &mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(count) => reader_transcript
+                    .lock()
+                    .unwrap()
+                    .extend_from_slice(&buffer[..count]),
+            }
+        }
+    });
+
+    // Verify header renders `Profile` + `mine`, peek at Additional capabilities
+    // without toggling anything, return with Esc, and save.
+    let mut cursor = wait_for_transcript(&transcript, "AI-JAIL", 0);
+    nix::unistd::write(&pty.master, b"a").unwrap();
+    cursor = wait_for_transcript(&transcript, "Capabilities", cursor);
+    nix::unistd::write(&pty.master, b"\x1b").unwrap();
+    cursor = wait_for_transcript(&transcript, "Presets", cursor);
+    nix::unistd::write(&pty.master, b"s").unwrap();
+    let _ = wait_for_transcript(&transcript, "Save with OPEN GitHub", cursor);
+    nix::unistd::write(&pty.master, b"\t\r").unwrap();
+
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            child.kill().unwrap();
+            break child.wait().unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    done.store(true, std::sync::atomic::Ordering::SeqCst);
+    drop(pty.master);
+    reader.join().unwrap();
+    let rendered =
+        String::from_utf8_lossy(&transcript.lock().unwrap()).into_owned();
+    assert_eq!(status.code(), Some(0), "{rendered}");
+    assert!(
+        rendered.contains(
+            "Profile: mine \u{b7} trusted global layer for this launch (not saved to project)"
+        ),
+        "{rendered}"
+    );
+    assert!(rendered.contains("Profile") && rendered.contains("mine"));
+    assert_tui_terminal_restored(&rendered);
+
+    // Saved project policy must NOT copy profile grants (`network`, `audio`,
+    // `terminal_passthrough`, `mine`) and must NOT emit `audio = false` or
+    // `terminal_passthrough = false` constraints.
+    let policy_path = fs::read_dir(xdg.join("ai-jail/projects"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let saved_policy = fs::read_to_string(&policy_path).unwrap();
+    for forbidden in ["mine", "network", "audio", "terminal_passthrough"] {
+        assert!(
+            !saved_policy.contains(forbidden),
+            "{forbidden} leaked or constrained in saved project policy:\n{saved_policy}"
+        );
+    }
+
+    // With `--profile mine`, all four profile settings apply (`network`,
+    // `audio`, `terminal_passthrough`, `agent_state`); without `--profile mine`,
+    // none of the profile-only grants leak into the project launch.
+    let with_profile = Command::new(common::ai_jail())
+        .args(["--profile", "mine", "status", "--json", "--", "omp"])
+        .current_dir(&project)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let with_stderr = String::from_utf8_lossy(&with_profile.stderr);
+    assert!(with_profile.status.success(), "{with_stderr}");
+    for expected in [
+        "profile=mine widens=network",
+        "profile=mine widens=audio",
+        "profile=mine widens=terminal_passthrough",
+    ] {
+        assert!(
+            with_stderr.contains(expected),
+            "missing {expected}:\n{with_stderr}"
+        );
+    }
+
+    let without_profile = Command::new(common::ai_jail())
+        .args(["status", "--json", "--", "omp"])
+        .current_dir(&project)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(without_profile.status.success());
+    let without_json: serde_json::Value =
+        serde_json::from_slice(&without_profile.stdout).unwrap();
+    let open = without_json["grants"]["open"].as_array().unwrap();
+    assert!(!open.iter().any(|item| item == "unrestricted_network"));
+    assert!(!open.iter().any(|item| item == "audio"));
+    assert!(!open.iter().any(|item| item == "terminal_passthrough"));
+
+    let _ = fs::remove_dir_all(root);
+}

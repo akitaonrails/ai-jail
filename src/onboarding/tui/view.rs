@@ -93,9 +93,9 @@ fn render_screen(frame: &mut Frame, app: &mut App<'_>) {
             muted(app),
         )),
     ];
-    // The shared-policy disclosure comes before the root, and the header
-    // wraps and grows to fit, so a long path never truncates it.
-    let shared_policy = app.policy_root.is_some();
+    // The shared-policy and named-profile disclosures wrap and grow the header
+    // to fit, so a long path or profile name never truncates them.
+    let extra_header = app.policy_root.is_some() || app.named_profile.is_some();
     if let Some(root) = &app.policy_root {
         header.push(Line::from(vec![
             Span::styled("Policy   ", muted(app)),
@@ -103,7 +103,20 @@ fn render_screen(frame: &mut Frame, app: &mut App<'_>) {
             Span::raw(format!(" \u{b7} {}", compact_home_path(root))),
         ]));
     }
-    let header_height = if shared_policy {
+    if let Some(profile) = &app.named_profile {
+        header.push(Line::from(vec![
+            Span::styled("Profile  ", muted(app)),
+            Span::styled(
+                profile.clone(),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                " \u{b7} trusted global layer for this launch (not saved to project)",
+                muted(app),
+            ),
+        ]));
+    }
+    let header_height = if extra_header {
         (wrapped_rows(&header, area.width) + 1).clamp(4, MAX_HEADER_HEIGHT)
     } else {
         4
@@ -125,7 +138,7 @@ fn render_screen(frame: &mut Frame, app: &mut App<'_>) {
     .areas(area);
 
     let header = Paragraph::new(header);
-    let header = if shared_policy {
+    let header = if extra_header {
         header.wrap(Wrap { trim: false })
     } else {
         header
@@ -1364,6 +1377,27 @@ mod tests {
         assert_eq!(
             app.wrapper.as_ref().unwrap().decisions,
             vec![Some(Decision::Approve)]
+        );
+    }
+
+    #[test]
+    fn header_names_selected_cli_profile() {
+        let mut selection = Selection::default();
+        let mut app = App::new(
+            &mut selection,
+            "omp",
+            "/work/project".into(),
+            false,
+            &Default::default(),
+            &[],
+        );
+        app.named_profile = Some("mine".into());
+        let rendered = buffer_text(96, 34, &mut app);
+        assert!(
+            rendered.contains(
+                "Profile  mine \u{b7} trusted global layer for this launch (not saved to project)"
+            ),
+            "{rendered}"
         );
     }
 }

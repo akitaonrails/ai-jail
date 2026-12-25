@@ -2320,8 +2320,14 @@ mod tests {
         assert!(forbidden_address("fd00:ec2::254".parse().unwrap(), true));
         assert!(forbidden_address("fd00:ec2::23".parse().unwrap(), true));
         assert!(forbidden_address("fd20:ce::254".parse().unwrap(), true));
-        assert!(forbidden_address("fd00:c1::a9fe:a9fe".parse().unwrap(), true));
-        assert!(forbidden_address("fd00:a9fe:a9fe::1".parse().unwrap(), true));
+        assert!(forbidden_address(
+            "fd00:c1::a9fe:a9fe".parse().unwrap(),
+            true
+        ));
+        assert!(forbidden_address(
+            "fd00:a9fe:a9fe::1".parse().unwrap(),
+            true
+        ));
         assert!(forbidden_address("fd00:42::42".parse().unwrap(), true));
         assert!(forbidden_address(
             "64:ff9b::169.254.169.254".parse().unwrap(),

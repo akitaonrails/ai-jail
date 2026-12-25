@@ -774,9 +774,12 @@ github = true
   already gives, one the restricted first-run defaults replace, and one
   `--lockdown` drops are not the profile's widening and print nothing.
 
-The final `Complete effective access` review names the selected profile as
-`Named profile: profile=NAME (a trusted global layer)`; text `status`
-prints `Named profile: profile=NAME`. The README section
+The onboarding header notes `Profile  NAME` when `--profile NAME` is active for
+the launch, while the checklist continues to edit only per-project grants (so
+unreviewed Additional capabilities do not override the profile's grants or copy
+them into the saved project file). The final `Complete effective access` review
+names the selected profile as `Named profile: profile=NAME (a trusted global
+layer)`; text `status` prints `Named profile: profile=NAME`. The README section
 [Named profiles](../README.md#named-profiles---profile-name) lists the merge
 order and the trust rules in full.
 
