@@ -201,6 +201,7 @@ impl LegacyMaskPlaceholder {
         Self::prepare_with(paths, |path| {
             OpenOptions::new()
                 .create_new(true)
+                .read(true)
                 .write(true)
                 .mode(0o600)
                 .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
@@ -218,11 +219,10 @@ impl LegacyMaskPlaceholder {
         if !paths.project.is_file() {
             return Ok(Self::not_ours(true));
         }
-        let mut created = false;
         let mut refused = None;
         for _ in 0..ATTEMPTS {
             if path.exists() {
-                match Self::share(&path, created) {
+                match Self::share(&path) {
                     Share::Held(placeholder) => return Ok(placeholder),
                     Share::NotAPlaceholder => return Ok(Self::not_ours(true)),
                     Share::Busy => {
@@ -232,7 +232,14 @@ impl LegacyMaskPlaceholder {
                 }
             }
             match create(&path) {
-                Ok(_) => created = true,
+                Ok(file) => match Self::hold_file(file, &path, true) {
+                    Share::Held(placeholder) => return Ok(placeholder),
+                    Share::NotAPlaceholder => return Ok(Self::not_ours(true)),
+                    Share::Busy => {
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                },
                 // A read-only project cannot contain the legacy file, and
                 // bwrap cannot create the mountpoint the mask needs. Skipping
                 // the mask grants nothing: the path is guaranteed absent.
@@ -280,8 +287,8 @@ impl LegacyMaskPlaceholder {
         }
     }
 
-    /// Hold the placeholder at `path`, whichever launch created it.
-    fn share(path: &Path, created: bool) -> Share {
+    /// Hold an existing placeholder at `path`.
+    fn share(path: &Path) -> Share {
         let file = match open_placeholder(path) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -289,10 +296,15 @@ impl LegacyMaskPlaceholder {
             }
             Err(_) => return Share::NotAPlaceholder,
         };
+        Self::hold_file(file, path, false)
+    }
+
+    fn hold_file(file: File, path: &Path, created: bool) -> Share {
         let Ok(meta) = file.metadata() else {
             return Share::NotAPlaceholder;
         };
         if !meta.is_file()
+            || meta.nlink() != 1
             || meta.len() != 0
             || meta.mode() & 0o777 != 0o600
             || meta.uid() != unsafe { nix::libc::geteuid() }
@@ -300,7 +312,7 @@ impl LegacyMaskPlaceholder {
             return Share::NotAPlaceholder;
         }
         let lock = match try_flock(&file, nix::libc::LOCK_SH) {
-            // Removed between the open and the lock.
+            // Removed between open/create and the lock.
             Ok(()) if !is_at(&file, path) => return Share::Busy,
             Ok(()) => Some(file),
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -334,6 +346,7 @@ impl Drop for LegacyMaskPlaceholder {
         };
         if meta.is_file()
             && !meta.file_type().is_symlink()
+            && meta.nlink() == 1
             && meta.dev() == self.dev
             && meta.ino() == self.ino
             && meta.len() == 0
@@ -3436,15 +3449,17 @@ mod tests {
         let own = LegacyMaskPlaceholder::prepare_with(&paths, |path| {
             calls += 1;
             match calls {
-                1 => Err(std::io::ErrorKind::AlreadyExists.into()),
+                1..=15 => Err(std::io::ErrorKind::AlreadyExists.into()),
                 _ => OpenOptions::new()
                     .create_new(true)
+                    .read(true)
                     .write(true)
                     .mode(0o600)
                     .open(path),
             }
         })
         .unwrap();
+        assert_eq!(calls, 16);
         assert!(mask.exists());
         drop(own);
         assert!(!mask.exists());
@@ -3468,6 +3483,16 @@ mod tests {
             assert_eq!(fs::read_to_string(&mask).unwrap(), text);
             fs::remove_file(&mask).unwrap();
         }
+        // A hardlinked empty 0600 file (`nlink > 1`) is also not our
+        // single-path placeholder and must not be unlinked.
+        let sibling = base.join("hardlinked-empty");
+        fs::write(&sibling, "").unwrap();
+        fs::set_permissions(&sibling, fs::Permissions::from_mode(0o600))
+            .unwrap();
+        fs::hard_link(&sibling, &mask).unwrap();
+        drop(LegacyMaskPlaceholder::prepare(&paths).unwrap());
+        assert!(mask.exists());
+        fs::remove_file(&mask).unwrap();
         let _ = fs::remove_dir_all(base);
     }
 
