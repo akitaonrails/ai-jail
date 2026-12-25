@@ -13,6 +13,7 @@ use std::os::unix::fs::{
     DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt,
 };
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub(crate) const MIGRATION_VERSION: u32 = 1;
 
@@ -125,6 +126,10 @@ pub(crate) struct LegacyMaskPlaceholder {
     path: Option<PathBuf>,
     dev: u64,
     ino: u64,
+    /// The placeholder, under a shared `flock` while this launch uses it.
+    /// The last launch to hold it removes it. `None` where the filesystem
+    /// has no `flock`: there the launch that created it removes it.
+    lock: Option<File>,
     /// Whether bwrap can bind the empty file over the legacy `.ai-jail`
     /// name. False when the project filesystem is read-only: the file
     /// cannot exist there, and bwrap cannot create a mountpoint for it.
@@ -148,11 +153,55 @@ impl Drop for StoreLock {
     }
 }
 
+enum Share {
+    Held(LegacyMaskPlaceholder),
+    /// Something else has the name: a real legacy file, a symlink.
+    NotAPlaceholder,
+    /// It is being removed at this moment.
+    Busy,
+}
+
+/// Never through a symlink, and without waiting on a FIFO.
+fn open_placeholder(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(
+            nix::libc::O_NOFOLLOW
+                | nix::libc::O_CLOEXEC
+                | nix::libc::O_NONBLOCK,
+        )
+        .open(path)
+}
+
+fn try_flock(file: &File, operation: nix::libc::c_int) -> std::io::Result<()> {
+    let operation = operation | nix::libc::LOCK_NB;
+    match unsafe { nix::libc::flock(file.as_raw_fd(), operation) } {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
+}
+
+/// Whether another launch holds this placeholder. When none does, `file`
+/// keeps it until closed, so that no launch starts to share it meanwhile.
+fn held_by_another_launch(file: &File) -> bool {
+    try_flock(file, nix::libc::LOCK_EX)
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
+}
+
+fn is_at(file: &File, path: &Path) -> bool {
+    match (file.metadata(), fs::symlink_metadata(path)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
 impl LegacyMaskPlaceholder {
     pub(crate) fn prepare(paths: &StorePaths) -> Result<Self, String> {
         Self::prepare_with(paths, |path| {
             OpenOptions::new()
                 .create_new(true)
+                .read(true)
                 .write(true)
                 .mode(0o600)
                 .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
@@ -162,48 +211,121 @@ impl LegacyMaskPlaceholder {
 
     fn prepare_with(
         paths: &StorePaths,
-        open: impl FnOnce(&Path) -> std::io::Result<File>,
+        mut create: impl FnMut(&Path) -> std::io::Result<File>,
     ) -> Result<Self, String> {
+        /// How often another launch may take the name, or drop it, first.
+        const ATTEMPTS: usize = 16;
         let path = paths.canonical_project.join(".ai-jail");
-        if !paths.project.is_file() || path.exists() {
-            return Ok(Self {
-                path: None,
-                dev: 0,
-                ino: 0,
-                mountable: true,
-            });
+        if !paths.project.is_file() {
+            return Ok(Self::not_ours(true));
         }
-        let file = match open(&path) {
+        let mut refused = None;
+        for _ in 0..ATTEMPTS {
+            if path.exists() {
+                match Self::share(&path) {
+                    Share::Held(placeholder) => return Ok(placeholder),
+                    Share::NotAPlaceholder => return Ok(Self::not_ours(true)),
+                    Share::Busy => {
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                }
+            }
+            match create(&path) {
+                Ok(file) => match Self::hold_file(file, &path, true) {
+                    Share::Held(placeholder) => return Ok(placeholder),
+                    Share::NotAPlaceholder => return Ok(Self::not_ours(true)),
+                    Share::Busy => {
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                },
+                // A read-only project cannot contain the legacy file, and
+                // bwrap cannot create the mountpoint the mask needs. Skipping
+                // the mask grants nothing: the path is guaranteed absent.
+                Err(error)
+                    if error.raw_os_error() == Some(nix::libc::EROFS) =>
+                {
+                    output::security_warn(&format!(
+                        "Legacy .ai-jail mask skipped: {} is on a read-only filesystem, so the file cannot exist there",
+                        paths.canonical_project.display()
+                    ));
+                    return Ok(Self::not_ours(false));
+                }
+                // Another launch was faster, or a dangling symlink, which
+                // never "exists" and is refused after the last attempt.
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::AlreadyExists =>
+                {
+                    refused = Some(error);
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "Cannot create secure legacy config mask {}: {error}",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        match refused {
+            Some(error) if !path.exists() => Err(format!(
+                "Cannot create secure legacy config mask {}: {error}",
+                path.display()
+            )),
+            _ => Ok(Self::not_ours(true)),
+        }
+    }
+
+    /// The name is masked as it is and left alone afterwards.
+    fn not_ours(mountable: bool) -> Self {
+        Self {
+            path: None,
+            dev: 0,
+            ino: 0,
+            lock: None,
+            mountable,
+        }
+    }
+
+    /// Hold an existing placeholder at `path`.
+    fn share(path: &Path) -> Share {
+        let file = match open_placeholder(path) {
             Ok(file) => file,
-            // A read-only project cannot contain the legacy file, and
-            // bwrap cannot create the mountpoint the mask needs. Skipping
-            // the mask grants nothing: the path is guaranteed absent.
-            Err(error) if error.raw_os_error() == Some(nix::libc::EROFS) => {
-                output::security_warn(&format!(
-                    "Legacy .ai-jail mask skipped: {} is on a read-only filesystem, so the file cannot exist there",
-                    paths.canonical_project.display()
-                ));
-                return Ok(Self {
-                    path: None,
-                    dev: 0,
-                    ino: 0,
-                    mountable: false,
-                });
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Share::Busy;
             }
-            Err(error) => {
-                return Err(format!(
-                    "Cannot create secure legacy config mask {}: {error}",
-                    path.display()
-                ));
-            }
+            Err(_) => return Share::NotAPlaceholder,
         };
-        let meta = file
-            .metadata()
-            .map_err(|e| format!("Cannot verify {}: {e}", path.display()))?;
-        Ok(Self {
-            path: Some(path),
+        Self::hold_file(file, path, false)
+    }
+
+    fn hold_file(file: File, path: &Path, created: bool) -> Share {
+        let Ok(meta) = file.metadata() else {
+            return Share::NotAPlaceholder;
+        };
+        if !meta.is_file()
+            || meta.nlink() != 1
+            || meta.len() != 0
+            || meta.mode() & 0o777 != 0o600
+            || meta.uid() != unsafe { nix::libc::geteuid() }
+        {
+            return Share::NotAPlaceholder;
+        }
+        let lock = match try_flock(&file, nix::libc::LOCK_SH) {
+            // Removed between open/create and the lock.
+            Ok(()) if !is_at(&file, path) => return Share::Busy,
+            Ok(()) => Some(file),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                return Share::Busy;
+            }
+            Err(_) if created => None,
+            Err(_) => return Share::NotAPlaceholder,
+        };
+        Share::Held(Self {
+            path: Some(path.to_path_buf()),
             dev: meta.dev(),
             ino: meta.ino(),
+            lock,
             mountable: true,
         })
     }
@@ -216,11 +338,15 @@ impl LegacyMaskPlaceholder {
 impl Drop for LegacyMaskPlaceholder {
     fn drop(&mut self) {
         let Some(path) = &self.path else { return };
+        if self.lock.as_ref().is_some_and(held_by_another_launch) {
+            return;
+        }
         let Ok(meta) = fs::symlink_metadata(path) else {
             return;
         };
         if meta.is_file()
             && !meta.file_type().is_symlink()
+            && meta.nlink() == 1
             && meta.dev() == self.dev
             && meta.ino() == self.ino
             && meta.len() == 0
@@ -398,17 +524,20 @@ fn validate_project_dir_with(
 /// not-yet-created exposure under a symlink into the trusted store is
 /// compared against the store's real path, not the symlink's spelling.
 fn canonical_or_absolute(path: &Path) -> Result<PathBuf, String> {
-    if path.exists() {
-        fs::canonicalize(path)
-            .map_err(|e| format!("Cannot resolve {}: {e}", path.display()))
-    } else if path.is_absolute() {
-        Ok(crate::sandbox::canonicalize_existing_prefix(path))
-    } else {
-        std::env::current_dir()
+    // Asked once: another launch's placeholder may go between two questions.
+    match fs::canonicalize(path) {
+        Ok(canonical) => Ok(canonical),
+        Err(e) if path.exists() => {
+            Err(format!("Cannot resolve {}: {e}", path.display()))
+        }
+        Err(_) if path.is_absolute() => {
+            Ok(crate::sandbox::canonicalize_existing_prefix(path))
+        }
+        Err(_) => std::env::current_dir()
             .map(|cwd| {
                 crate::sandbox::canonicalize_existing_prefix(&cwd.join(path))
             })
-            .map_err(|e| format!("Cannot resolve {}: {e}", path.display()))
+            .map_err(|e| format!("Cannot resolve {}: {e}", path.display())),
     }
 }
 
@@ -1309,6 +1438,20 @@ fn migrate_project(
     let Some(source) = read_legacy_regular(&paths.legacy_project)? else {
         return Ok(());
     };
+    // An empty file states no policy. It is the mask placeholder of a launch
+    // that is still running, unless nobody holds it: then a crash left it.
+    let legacy = &paths.legacy_project;
+    let _unused =
+        match source.bytes.is_empty().then(|| open_placeholder(legacy)) {
+            None => None,
+            Some(Ok(file))
+                if !held_by_another_launch(&file) && is_at(&file, legacy) =>
+            {
+                Some(file)
+            }
+            Some(Err(e)) if e.kind() != std::io::ErrorKind::NotFound => None,
+            Some(_) => return Ok(()),
+        };
     let raw = &source.bytes;
     let text = std::str::from_utf8(raw).map_err(|e| {
         format!("Failed to parse {}: {e}", paths.legacy_project.display())
@@ -3237,6 +3380,7 @@ mod tests {
             path: Some(path.clone()),
             dev: meta.dev(),
             ino: meta.ino() + 1,
+            lock: None,
             mountable: true,
         });
         assert_eq!(fs::read_to_string(&path).unwrap(), "replacement");
@@ -3265,6 +3409,103 @@ mod tests {
 
         assert!(!placeholder.legacy_mask_mountable());
         assert!(!project.join(".ai-jail").exists());
+        let _ = fs::remove_dir_all(base);
+    }
+
+    /// A project with a stored policy, which is when a placeholder is made.
+    fn project_with_policy(name: &str) -> (PathBuf, StorePaths, PathBuf) {
+        let base = canonical_temp_dir()
+            .join(format!("ai-jail-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let project = base.join("project");
+        fs::create_dir_all(&project).unwrap();
+        let paths =
+            store_paths_at(&project, &base.join("store"), &base.join("home"));
+        fs::create_dir_all(paths.project.parent().unwrap()).unwrap();
+        fs::write(&paths.project, "").unwrap();
+        (base, paths, project.join(".ai-jail"))
+    }
+
+    #[test]
+    fn last_launch_using_the_placeholder_removes_it() {
+        let (base, paths, mask) = project_with_policy("placeholder-shared");
+        let first = LegacyMaskPlaceholder::prepare(&paths).unwrap();
+        let second = LegacyMaskPlaceholder::prepare(&paths).unwrap();
+        drop(first);
+        assert!(mask.exists(), "the second launch still masks it");
+        let third = LegacyMaskPlaceholder::prepare(&paths).unwrap();
+        drop(second);
+        assert!(mask.exists(), "the third launch still masks it");
+        drop(third);
+        assert!(!mask.exists());
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn placeholder_prepare_survives_losing_the_race_to_create() {
+        let (base, paths, mask) = project_with_policy("placeholder-race");
+        // Another launch made it first, and has already removed it again.
+        let mut calls = 0;
+        let own = LegacyMaskPlaceholder::prepare_with(&paths, |path| {
+            calls += 1;
+            match calls {
+                1..=15 => Err(std::io::ErrorKind::AlreadyExists.into()),
+                _ => OpenOptions::new()
+                    .create_new(true)
+                    .read(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(path),
+            }
+        })
+        .unwrap();
+        assert_eq!(calls, 16);
+        assert!(mask.exists());
+        drop(own);
+        assert!(!mask.exists());
+
+        // A dangling symlink is nobody's placeholder: refused, not followed.
+        std::os::unix::fs::symlink(base.join("nowhere"), &mask).unwrap();
+        let error = LegacyMaskPlaceholder::prepare(&paths).err().unwrap();
+        assert!(error.contains("Cannot create"), "{error}");
+        assert!(!base.join("nowhere").exists());
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn a_file_that_is_no_placeholder_is_never_removed() {
+        let (base, paths, mask) = project_with_policy("placeholder-foreign");
+        for (text, mode) in [("no_gpu = true\n", 0o600), ("", 0o644)] {
+            fs::write(&mask, text).unwrap();
+            fs::set_permissions(&mask, fs::Permissions::from_mode(mode))
+                .unwrap();
+            drop(LegacyMaskPlaceholder::prepare(&paths).unwrap());
+            assert_eq!(fs::read_to_string(&mask).unwrap(), text);
+            fs::remove_file(&mask).unwrap();
+        }
+        // A hardlinked empty 0600 file (`nlink > 1`) is also not our
+        // single-path placeholder and must not be unlinked.
+        let sibling = base.join("hardlinked-empty");
+        fs::write(&sibling, "").unwrap();
+        fs::set_permissions(&sibling, fs::Permissions::from_mode(0o600))
+            .unwrap();
+        fs::hard_link(&sibling, &mask).unwrap();
+        drop(LegacyMaskPlaceholder::prepare(&paths).unwrap());
+        assert!(mask.exists());
+        fs::remove_file(&mask).unwrap();
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn migration_leaves_the_placeholder_of_a_running_launch() {
+        let (base, paths, mask) = project_with_policy("placeholder-migration");
+        let running = LegacyMaskPlaceholder::prepare(&paths).unwrap();
+        let mut notices = Vec::new();
+        migrate_project(&paths, &mut notices).unwrap();
+        assert!(mask.exists());
+        assert!(notices.is_empty());
+        drop(running);
+        assert!(!mask.exists());
         let _ = fs::remove_dir_all(base);
     }
 
