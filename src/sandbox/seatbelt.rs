@@ -22,6 +22,13 @@ const SYSTEM_READ_PATHS: &[&str] = &[
     "/dev",
 ];
 
+/// The links `xcode-select` keeps to the selected developer directory. The
+/// lookup tries both.
+const DEVELOPER_DIR_LINKS: &[&str] = &[
+    "/private/var/select/developer_dir",
+    "/private/var/db/xcode_select_link",
+];
+
 pub struct SandboxGuard;
 
 pub fn check() -> Result<(), String> {
@@ -1249,6 +1256,16 @@ fn push_file_read_section(
     );
     profile
         .push_str("(allow file-read* (literal \"/private/var/select/sh\"))\n");
+    // /usr/bin/git, clang, make, python3 and the like are stubs that look up
+    // the selected developer directory through these links, and fail when one
+    // of them exists but cannot be read. macos_read_paths grants the target.
+    for link in DEVELOPER_DIR_LINKS {
+        if Path::new(link).is_symlink() {
+            profile.push_str(&format!(
+                "(allow file-read* (literal \"{link}\"))\n"
+            ));
+        }
+    }
     if is_claude {
         // /tmp is a symlink into /private/tmp; push_path_rule
         // canonicalizes every path it emits, so the write grant for
@@ -1611,6 +1628,15 @@ fn application_bundle_root(path: &Path) -> Option<PathBuf> {
     None
 }
 
+/// What the tools in a developer directory have to read: for the one in an
+/// Xcode.app the whole bundle, as they load frameworks next to it.
+fn developer_dir_root(dir: &Path) -> PathBuf {
+    dir.ancestors()
+        .find(|path| path.extension().is_some_and(|ext| ext == "app"))
+        .unwrap_or(dir)
+        .to_path_buf()
+}
+
 /// Prepare the real launch's session directory with mode 0700.
 fn macos_session_tmpdir() -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
@@ -1911,6 +1937,14 @@ fn macos_read_paths(config: &Config, project_dir: &Path) -> Vec<PathBuf> {
             // canonically, so the raw forms would produce one duplicate
             // allow in every profile.
             push_unique(canonicalize_or_keep(&pb));
+        }
+    }
+
+    // The command line tools are in /Library, which is readable already.
+    // The tools of a selected Xcode.app are not.
+    for link in DEVELOPER_DIR_LINKS {
+        if let Ok(dir) = std::fs::canonicalize(link) {
+            push_unique(developer_dir_root(&dir));
         }
     }
 
@@ -3892,6 +3926,63 @@ mod tests {
         assert!(profile.contains(
             "(allow file-read* (literal \"/private/var/select/sh\"))"
         ));
+    }
+
+    #[test]
+    fn developer_dir_root_is_the_bundle_or_the_directory() {
+        for (dir, root) in [
+            (
+                "/Applications/Xcode-27.app/Contents/Developer",
+                "/Applications/Xcode-27.app",
+            ),
+            (
+                "/Library/Developer/CommandLineTools",
+                "/Library/Developer/CommandLineTools",
+            ),
+        ] {
+            assert_eq!(developer_dir_root(Path::new(dir)), Path::new(root));
+        }
+    }
+
+    #[test]
+    fn selected_developer_tools_run_in_the_sandbox() {
+        // /usr/bin/make is a stub that runs the make of the selected
+        // developer directory.
+        let make = Path::new("/usr/bin/make");
+        let args = Path::new("--version");
+        let works = Command::new(make)
+            .arg(args)
+            .output()
+            .is_ok_and(|output| output.status.success());
+        if !works || already_sandboxed() {
+            return;
+        }
+
+        let project = std::env::current_dir().unwrap();
+        for lockdown in [false, true] {
+            let config = Config {
+                command: vec!["bash".into()],
+                lockdown: Some(lockdown),
+                ..Config::default()
+            };
+            let profile = generate_sbpl_profile(&config, &project);
+            // Without this the command line tools are used instead, or
+            // nothing works when they are not installed.
+            for link in DEVELOPER_DIR_LINKS {
+                if let Ok(dir) = std::fs::canonicalize(link) {
+                    let root = developer_dir_root(&dir);
+                    let rule = format!(
+                        "(allow file-read* (subpath \"{}\"))",
+                        root.display()
+                    );
+                    assert!(profile.contains(&rule), "missing {rule}");
+                }
+            }
+            assert!(
+                run_with_profile(&profile, "/usr/bin/make", args),
+                "make must run with lockdown {lockdown}:\n{profile}"
+            );
+        }
     }
 
     #[test]
