@@ -577,8 +577,8 @@ project policy can enable the restriction, never disable a global
 `protect_git_metadata = true`. On macOS, Seatbelt regex rules also cover absent
 paths, worktree `.git` files, and `.git` renames; on Linux, read-only bind
 mounts and a mountpoint pin on `.git` block in-place edits, file replacement,
-and renaming `.git` in existing repositories (use `--map .git` or `--lockdown`
-when untrusted code must not write anywhere inside `.git`).
+and renaming `.git` in existing repositories (use `--map .git` / `--ro-map .git`
+or `--lockdown` when untrusted code must not write anywhere inside `.git`).
 
 ## Linked worktrees
 
