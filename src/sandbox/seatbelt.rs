@@ -509,10 +509,7 @@ fn generate_launch_profile(
             .chain(explicit_deny_paths.iter())
             .cloned(),
     );
-    let ssh_agent = if config.ssh_enabled()
-        && !lockdown
-        && config.browser_profile().is_none()
-    {
+    let ssh_agent = if ssh_active(config) {
         std::env::var_os("SSH_AUTH_SOCK").and_then(|path| {
             resolve_ssh_agent(Path::new(&path), &user_deny_paths)
         })
@@ -587,14 +584,7 @@ fn generate_launch_profile(
     push_allow_pty_section(&mut profile, config);
     push_network_section(&mut profile, config, proxy_port);
     push_codex_control_socket_section(&mut profile, config);
-    if let Some(socket) = ssh_agent.as_deref().and_then(Path::to_str) {
-        let escaped = sbpl_escape(socket);
-        profile.push_str("; Host SSH agent (--ssh)\n");
-        profile.push_str("(allow system-socket (socket-domain AF_UNIX))\n");
-        profile.push_str(&format!(
-            "(allow network-outbound (remote unix-socket (path-literal \"{escaped}\")))\n\n"
-        ));
-    }
+    push_ssh_section(&mut profile, config, ssh_agent.as_deref());
     let is_claude = config.has_harness("claude");
     push_file_read_section(
         &mut profile,
@@ -1053,6 +1043,58 @@ fn push_codex_control_socket_section(profile: &mut String, config: &Config) {
         "(allow network-bind (local unix-socket \
          (path-regex #\"^/private/tmp/codex-daemon-{uid}/[0-9a-f]+$\")))\n\n"
     ));
+}
+
+/// `--ssh` and selected-key SSH. OpenSSH looks up the current user before
+/// anything else and exits with "No user exists for uid N" when the directory
+/// service is denied, so allow that one service whenever full or selected-key
+/// SSH is active outside lockdown and browser mode (unless Codex's section
+/// already emitted it). For `--ssh`, the ambient host agent is a Unix socket,
+/// which Seatbelt checks as `network-outbound` against the resolved path: name
+/// that one path so the agent remains reachable when the network is filtered or
+/// off.
+fn push_ssh_section(
+    profile: &mut String,
+    config: &Config,
+    ssh_agent: Option<&Path>,
+) {
+    if !ssh_directory_lookup_active(config) {
+        return;
+    }
+    if !config.has_harness("codex") {
+        profile.push_str(
+            "; OpenSSH user lookup (--ssh / selected-key SSH)\n\
+             (allow mach-lookup \
+             (global-name \"com.apple.system.opendirectoryd.libinfo\"))\n\n",
+        );
+    }
+    if ssh_active(config)
+        && let Some(socket) = ssh_agent.and_then(Path::to_str)
+    {
+        let escaped = sbpl_escape(socket);
+        profile.push_str("; Host SSH agent (--ssh)\n");
+        profile.push_str("(allow system-socket (socket-domain AF_UNIX))\n");
+        profile.push_str(&format!(
+            "(allow network-outbound (remote unix-socket (path-literal \"{escaped}\")))\n\n"
+        ));
+    }
+}
+
+/// `--ssh` applies outside lockdown and browser mode, as on Linux.
+fn ssh_active(config: &Config) -> bool {
+    config.ssh_enabled()
+        && !config.lockdown_enabled()
+        && config.browser_profile().is_none()
+}
+
+fn ssh_directory_lookup_active(config: &Config) -> bool {
+    let selected_key_ssh = config
+        .env_pass
+        .iter()
+        .any(|entry| crate::ssh_restricted::is_runtime_env(entry));
+    (config.ssh_enabled() || selected_key_ssh)
+        && !config.lockdown_enabled()
+        && config.browser_profile().is_none()
 }
 
 /// `--macos-chromium`: the Chromium browser process registers a bootstrap
@@ -3465,6 +3507,260 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// A canonical temp dir holding a listening socket and, beside it, a
+    /// project dir, so no project grant covers the socket. The name stays
+    /// short: Darwin caps a Unix socket path at 104 bytes.
+    fn ssh_agent_fixture(
+        label: &str,
+    ) -> (PathBuf, PathBuf, PathBuf, std::os::unix::net::UnixListener) {
+        let root = std::env::temp_dir()
+            .join(format!("aj-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("project")).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let socket = root.join("agent.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        (root.clone(), root.join("project"), socket, listener)
+    }
+
+    const SSH_USER_LOOKUP: &str = "(allow mach-lookup \
+         (global-name \"com.apple.system.opendirectoryd.libinfo\"))";
+
+    fn ssh_agent_rule(socket: &Path) -> String {
+        format!(
+            "(allow network-outbound (remote unix-socket (path-literal \"{}\")))",
+            socket.display()
+        )
+    }
+
+    /// Whether `profile` lets a child connect to the Unix socket at `path`.
+    fn connects_under_profile(profile: &str, path: &Path) -> bool {
+        Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", profile, "--", "/usr/bin/nc", "-U", "-w", "1"])
+            .arg(path)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("failed to run sandbox-exec")
+            .status
+            .success()
+    }
+
+    fn can_run_live_connect_check() -> bool {
+        Path::new("/usr/bin/sandbox-exec").is_file()
+            && Path::new("/usr/bin/nc").is_file()
+            && !already_sandboxed()
+    }
+
+    #[test]
+    fn ssh_grants_the_agent_socket_and_user_lookup() {
+        let _env = ENV_LOCK.lock().unwrap();
+        let (root, project, socket, _listener) = ssh_agent_fixture("ssh");
+        let _sock = EnvVarGuard::set("SSH_AUTH_SOCK", &socket);
+        let ssh = Config {
+            command: vec!["bash".into()],
+            no_mise: Some(true),
+            ssh: Some(true),
+            ..Config::default()
+        };
+        let rule = ssh_agent_rule(&socket);
+        let child_sock = |config: &Config| {
+            build(config, &project, false, None, None)
+                .unwrap()
+                .get_envs()
+                .find(|(key, _)| *key == "SSH_AUTH_SOCK")
+                .and_then(|(_, value)| value.map(|v| v.to_os_string()))
+        };
+
+        let profile = generate_sbpl_profile(&ssh, &project);
+        assert!(profile.contains(&rule), "missing {rule}:\n{profile}");
+        assert_eq!(child_sock(&ssh).as_deref(), Some(socket.as_os_str()));
+
+        let no_ssh = Config {
+            ssh: Some(false),
+            ..ssh.clone()
+        };
+        let denied = Config {
+            deny_paths: vec![socket.clone()],
+            ..ssh.clone()
+        };
+        // (label, config, whether OpenSSH's user lookup is still allowed)
+        for (label, config, lookup) in [
+            ("no --ssh", no_ssh.clone(), false),
+            (
+                "lockdown",
+                Config {
+                    lockdown: Some(true),
+                    ..ssh.clone()
+                },
+                false,
+            ),
+            (
+                "browser",
+                Config {
+                    browser_profile: Some("soft".into()),
+                    ..ssh.clone()
+                },
+                false,
+            ),
+            ("deny-path", denied.clone(), true),
+        ] {
+            let other = generate_sbpl_profile(&config, &project);
+            assert!(!other.contains(&rule), "{label}");
+            assert_eq!(other.contains(SSH_USER_LOOKUP), lookup, "{label}");
+            assert_eq!(child_sock(&config), None, "{label}");
+        }
+        assert!(profile.contains(SSH_USER_LOOKUP));
+        {
+            let _unset = EnvVarGuard::remove("SSH_AUTH_SOCK");
+            let without_agent = generate_sbpl_profile(&ssh, &project);
+            assert!(without_agent.contains(SSH_USER_LOOKUP));
+            assert!(!without_agent.contains("remote unix-socket"));
+
+            // Selected-key SSH sets a launch-scoped SSH_AUTH_SOCK runtime entry
+            // while keeping `ssh = false`; it also needs OpenSSH user lookup
+            // outside lockdown and browser mode, and must not duplicate the
+            // rule when Codex already emitted it.
+            let runtime_sock = format!(
+                "SSH_AUTH_SOCK={}/ai-jail-ssh-{}-1/agent.sock",
+                std::env::temp_dir().display(),
+                std::process::id()
+            );
+            let selected_key = Config {
+                ssh: Some(false),
+                network: Some(true),
+                env_pass: vec![runtime_sock.clone()],
+                ..ssh.clone()
+            };
+            let selected_profile =
+                generate_sbpl_profile(&selected_key, &project);
+            assert_eq!(selected_profile.matches(SSH_USER_LOOKUP).count(), 1);
+            for blocked in [
+                Config {
+                    lockdown: Some(true),
+                    ..selected_key.clone()
+                },
+                Config {
+                    browser_profile: Some("soft".into()),
+                    ..selected_key.clone()
+                },
+            ] {
+                let blocked_profile = generate_sbpl_profile(&blocked, &project);
+                assert!(!blocked_profile.contains(SSH_USER_LOOKUP));
+            }
+            let codex_ssh = Config {
+                command: vec!["codex".into()],
+                ..ssh.clone()
+            };
+            let codex_profile = generate_sbpl_profile(&codex_ssh, &project);
+            assert_eq!(
+                codex_profile
+                    .matches("com.apple.system.opendirectoryd.libinfo")
+                    .count(),
+                1
+            );
+        }
+
+        // The default network posture is offline, so only the socket rule
+        // can let the connect through.
+        if can_run_live_connect_check() {
+            assert!(
+                connects_under_profile(&profile, &socket),
+                "--ssh must reach the agent socket under sandbox-exec"
+            );
+            for (label, config) in
+                [("no --ssh", &no_ssh), ("deny-path", &denied)]
+            {
+                assert!(
+                    !connects_under_profile(
+                        &generate_sbpl_profile(config, &project),
+                        &socket
+                    ),
+                    "{label}: the agent socket must stay closed"
+                );
+            }
+            // ssh exits with "No user exists for uid N" when the user lookup
+            // is denied. `-F /dev/null` keeps the host's ssh config out.
+            let run_ssh = |profile: &str| {
+                Command::new("/usr/bin/sandbox-exec")
+                    .args(["-p", profile, "--", "/usr/bin/ssh", "-F"])
+                    .args(["/dev/null", "-G", "example.com"])
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    .expect("failed to run sandbox-exec")
+            };
+            if Path::new("/usr/bin/ssh").is_file() {
+                let with = run_ssh(&profile);
+                assert!(
+                    with.status.success(),
+                    "ssh must start with --ssh: {}",
+                    String::from_utf8_lossy(&with.stderr)
+                );
+                let without =
+                    run_ssh(&generate_sbpl_profile(&no_ssh, &project));
+                assert!(!without.status.success());
+                assert!(
+                    String::from_utf8_lossy(&without.stderr)
+                        .contains("No user exists"),
+                    "the user lookup must stay closed without --ssh"
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn ssh_agent_socket_reached_through_symlinks() {
+        // Agents such as 1Password are often reached through a symlinked
+        // SSH_AUTH_SOCK. `resolve_ssh_agent` resolves the symlink chain and
+        // forwards the canonical socket path to both Seatbelt and the child.
+        let _env = ENV_LOCK.lock().unwrap();
+        let (root, project, socket, _listener) = ssh_agent_fixture("ssh-ln");
+        let links = root.join("l");
+        std::fs::create_dir(&links).unwrap();
+        let (outer, inner) = (links.join("a"), links.join("b"));
+        std::os::unix::fs::symlink(&socket, &inner).unwrap();
+        std::os::unix::fs::symlink("b", &outer).unwrap();
+        let _sock = EnvVarGuard::set("SSH_AUTH_SOCK", &outer);
+        let config = Config {
+            command: vec!["bash".into()],
+            no_mise: Some(true),
+            ssh: Some(true),
+            ..Config::default()
+        };
+
+        let profile = generate_sbpl_profile(&config, &project);
+        let rule = ssh_agent_rule(&socket);
+        assert!(profile.contains(&rule), "missing {rule}:\n{profile}");
+        let child_sock = build(&config, &project, false, None, None)
+            .unwrap()
+            .get_envs()
+            .find(|(key, _)| *key == "SSH_AUTH_SOCK")
+            .and_then(|(_, value)| value.map(OsStr::to_os_string));
+        assert_eq!(child_sock.as_deref(), Some(socket.as_os_str()));
+
+        // A deny on the links wins even though the socket sits elsewhere.
+        let denied = Config {
+            deny_paths: vec![links.clone()],
+            ..config.clone()
+        };
+        let denied_profile = generate_sbpl_profile(&denied, &project);
+        assert!(!denied_profile.contains(&rule), "{denied_profile}");
+
+        if can_run_live_connect_check() {
+            assert!(
+                connects_under_profile(&profile, &socket),
+                "--ssh must reach the resolved agent socket"
+            );
+            assert!(
+                !connects_under_profile(&denied_profile, &socket),
+                "a deny-path on the links must keep the agent closed"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn codex_build_prepends_private_ps_helper_to_path() {
         let _env = ENV_LOCK.lock().unwrap();
@@ -3806,7 +4102,7 @@ mod tests {
         let profile = generate_sbpl_profile(&config, &fixture.project_dir);
         assert!(profile.contains(&rule));
         assert_eq!(child_agent(&config).as_deref(), Some(socket.as_os_str()));
-        assert!(!profile.contains("com.apple.system.opendirectoryd.libinfo"));
+        assert!(profile.contains("com.apple.system.opendirectoryd.libinfo"));
 
         if !already_sandboxed() && Path::new("/usr/bin/nc").is_file() {
             let status = Command::new("/usr/bin/sandbox-exec")

@@ -1162,7 +1162,7 @@ mod tests {
         app.selected = 3;
         app.detail_scroll = u16::MAX;
         let rendered = buffer_text(72, 40, &mut app);
-        assert!(rendered.contains("lines 8–15/15"), "{rendered}");
+        assert!(rendered.contains("lines 9–16/16"), "{rendered}");
         assert!(rendered.contains("Use when"), "{rendered}");
         assert!(rendered.contains("PgUp/PgDn"), "{rendered}");
     }

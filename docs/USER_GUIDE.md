@@ -172,8 +172,11 @@ The broad compatibility choices remain clearly OPEN:
 
 - Full host SSH shares `~/.ssh` and the ambient agent. On macOS, the agent
   grant uses the resolved Unix socket from `SSH_AUTH_SOCK` even with filtered
-  or offline networking. Explicit path restrictions can suppress the grant.
-  Some OpenSSH commands also require the macOS directory service.
+  or offline networking, and permits `com.apple.system.opendirectoryd.libinfo`
+  so OpenSSH tools can resolve the current user (which also lets jailed
+  processes read local and directory user and group records). Explicit path
+  restrictions can suppress the socket grant, and lockdown or browser mode
+  disables both.
 - Full host GitHub access shares the active host `gh` token.
 - Host container-engine access controls the selected Docker or Podman daemon.
   It can mount host paths and is effectively the daemon owner's full authority.
