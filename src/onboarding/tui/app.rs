@@ -797,7 +797,7 @@ impl<'a> App<'a> {
                 self.harness
             ),
             CapabilityId::FullSsh => format!(
-                "OPEN access\n{} and its child processes can read every file in ~/.ssh and use every key in your host SSH agent.\n\nScope\nAny SSH account accepted by those keys.\n\nRisk\nPrivate keys can be copied and agent signatures can impersonate you.\n\n{saved}",
+                "OPEN access\n{} and its child processes can read every file in ~/.ssh and use every key in your host SSH agent.\n\nScope\nAny SSH account accepted by those keys. On macOS, OpenSSH lookup also exposes local and directory user/group records.\n\nRisk\nPrivate keys can be copied and agent signatures can impersonate you.\n\n{saved}",
                 self.harness
             ),
             CapabilityId::RestrictedSsh => {
@@ -848,7 +848,7 @@ impl<'a> App<'a> {
                         "Selected keys\nNone\n\nDestinations\nNone".into()
                     });
                 format!(
-                    "{selected}\n\nTo change\nPress Enter or Space to add or remove keys and destinations.\n\nStill private\nPrivate-key files and your normal host agent never enter the jail.\n\nAlso needed\nSSH network access must be enabled separately."
+                    "{selected}\n\nTo change\nPress Enter or Space to add or remove keys and destinations.\n\nStill private\nPrivate-key files and your normal host agent never enter the jail.\n\nAlso needed\nSSH network access must be enabled separately; macOS permits OpenSSH user/group lookup."
                 )
             }
             CapabilityId::FullGithub => format!(

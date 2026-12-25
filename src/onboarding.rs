@@ -977,13 +977,13 @@ fn open_grant(kind: &str, harness: &str, saved: Option<bool>) -> GrantSpec {
     match kind {
         "ssh" => GrantSpec {
             resource: "~/.ssh and the ambient SSH_AUTH_SOCK".into(),
-            access: "Read every SSH file and request signatures from every loaded agent identity".into(),
+            access: "Read every SSH file and request signatures from every loaded agent identity; on macOS, query local and directory user/group records required by OpenSSH".into(),
             process,
             duration: duration(saved),
-            scope: "Any reachable SSH destination and every identity exposed by the host agent".into(),
+            scope: "Any reachable SSH destination, every identity exposed by the host agent, and macOS OpenDirectory user/group lookup outside lockdown and browser mode".into(),
             limits: "Read-only private key files can still be copied; signatures are not destination-scoped".into(),
             default: "Not shared unless explicitly selected; Mostly open enables it".into(),
-            consequence: "Jailed processes may impersonate the host user to SSH services".into(),
+            consequence: "Jailed processes may impersonate the host user to SSH services and, on macOS, enumerate local or directory user and group records".into(),
             remote: None,
             authority: Some("Every account accepted by an exposed key".into()),
             risk: Risk::Open,
@@ -1057,7 +1057,7 @@ fn restricted_ssh_grant(
     let constrained = !policy.destinations.is_empty();
     GrantSpec {
         resource: format!("Fresh SSH agent containing only {fingerprints}"),
-        access: "Request signatures; private key files and the ambient agent stay outside the jail".into(),
+        access: "Request signatures; private key files and the ambient agent stay outside the jail (on macOS, permits local/directory user and group lookup required by OpenSSH)".into(),
         process: process_label(harness),
         duration: format!(
             "Agent lives for this jail; loaded keys expire after {} seconds; {}",
@@ -2821,14 +2821,14 @@ pub(crate) fn render_effective_access_with_forge(
     );
     authority(
         config.ssh_enabled(),
-        "~/.ssh and SSH_AUTH_SOCK; read keys/config and request signatures; every loaded identity and reachable SSH service; jailed processes can impersonate the user",
+        "~/.ssh and SSH_AUTH_SOCK; read keys/config, request signatures, and on macOS query local/directory user and group records for OpenSSH; every loaded identity and reachable SSH service; jailed processes can impersonate the user",
     );
     authority(
         config
             .env_pass
             .iter()
             .any(|entry| crate::ssh_restricted::is_runtime_env(entry)),
-        "ALLOWED: launch-scoped selected-key SSH agent; request signatures without reading private keys or the ambient agent; selected identities and saved destination constraints; accepted accounts can be used during this jail run",
+        "ALLOWED: launch-scoped selected-key SSH agent; request signatures without reading private keys or the ambient agent (on macOS, permits local/directory user and group lookup for OpenSSH); selected identities and saved destination constraints; accepted accounts can be used during this jail run",
     );
     authority(
         config.github_enabled(),
@@ -3988,6 +3988,24 @@ mod tests {
         for kind in ["ssh", "github", "network", "loopback-connect"] {
             assert_eq!(open_grant(kind, "claude", None).risk, Risk::Open);
         }
+        let ssh = open_grant("ssh", "claude", Some(true)).render();
+        assert!(ssh.contains("user/group records"), "{ssh}");
+        let effective = render_effective_access(
+            &Config {
+                command: vec!["claude".into()],
+                ssh: Some(true),
+                ..Config::default()
+            },
+            Path::new("/work/project"),
+            "claude",
+            Some(true),
+            &[],
+        )
+        .unwrap();
+        assert!(
+            effective.contains("user and group records for OpenSSH"),
+            "{effective}"
+        );
     }
 
     #[test]
@@ -4010,6 +4028,7 @@ mod tests {
             restricted_ssh_grant(&policy, "claude", Some(true)).render();
         assert!(rendered.contains("SHA256:fixture"));
         assert!(rendered.contains("private key files"));
+        assert!(rendered.contains("user and group lookup"));
         assert!(rendered.contains("Only verified destination constraints"));
         assert!(rendered.contains("github.com"));
     }

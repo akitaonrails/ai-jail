@@ -1045,28 +1045,32 @@ fn push_codex_control_socket_section(profile: &mut String, config: &Config) {
     ));
 }
 
-/// `--ssh`. OpenSSH looks up the current user before anything else and exits
-/// with "No user exists for uid N" when the directory service is denied, so
-/// allow that one service, as Codex already gets. The host agent is a Unix
-/// socket, which Seatbelt checks as `network-outbound` against the resolved
-/// path: name that one path, or the agent is unreachable whenever the network
-/// is filtered or off.
+/// `--ssh` and selected-key SSH. OpenSSH looks up the current user before
+/// anything else and exits with "No user exists for uid N" when the directory
+/// service is denied, so allow that one service whenever full or selected-key
+/// SSH is active outside lockdown and browser mode (unless Codex's section
+/// already emitted it). For `--ssh`, the ambient host agent is a Unix socket,
+/// which Seatbelt checks as `network-outbound` against the resolved path: name
+/// that one path so the agent remains reachable when the network is filtered or
+/// off.
 fn push_ssh_section(
     profile: &mut String,
     config: &Config,
     ssh_agent: Option<&Path>,
 ) {
-    if !ssh_active(config) {
+    if !ssh_directory_lookup_active(config) {
         return;
     }
     if !config.has_harness("codex") {
-        profile.push_str("; OpenSSH user lookup (--ssh)\n");
         profile.push_str(
-            "(allow mach-lookup \
+            "; OpenSSH user lookup (--ssh / selected-key SSH)\n\
+             (allow mach-lookup \
              (global-name \"com.apple.system.opendirectoryd.libinfo\"))\n\n",
         );
     }
-    if let Some(socket) = ssh_agent.and_then(Path::to_str) {
+    if ssh_active(config)
+        && let Some(socket) = ssh_agent.and_then(Path::to_str)
+    {
         let escaped = sbpl_escape(socket);
         profile.push_str("; Host SSH agent (--ssh)\n");
         profile.push_str("(allow system-socket (socket-domain AF_UNIX))\n");
@@ -1079,6 +1083,16 @@ fn push_ssh_section(
 /// `--ssh` applies outside lockdown and browser mode, as on Linux.
 fn ssh_active(config: &Config) -> bool {
     config.ssh_enabled()
+        && !config.lockdown_enabled()
+        && config.browser_profile().is_none()
+}
+
+fn ssh_directory_lookup_active(config: &Config) -> bool {
+    let selected_key_ssh = config
+        .env_pass
+        .iter()
+        .any(|entry| crate::ssh_restricted::is_runtime_env(entry));
+    (config.ssh_enabled() || selected_key_ssh)
         && !config.lockdown_enabled()
         && config.browser_profile().is_none()
 }
@@ -3597,6 +3611,49 @@ mod tests {
             let without_agent = generate_sbpl_profile(&ssh, &project);
             assert!(without_agent.contains(SSH_USER_LOOKUP));
             assert!(!without_agent.contains("remote unix-socket"));
+
+            // Selected-key SSH sets a launch-scoped SSH_AUTH_SOCK runtime entry
+            // while keeping `ssh = false`; it also needs OpenSSH user lookup
+            // outside lockdown and browser mode, and must not duplicate the
+            // rule when Codex already emitted it.
+            let runtime_sock = format!(
+                "SSH_AUTH_SOCK={}/ai-jail-ssh-{}-1/agent.sock",
+                std::env::temp_dir().display(),
+                std::process::id()
+            );
+            let selected_key = Config {
+                ssh: Some(false),
+                network: Some(true),
+                env_pass: vec![runtime_sock.clone()],
+                ..ssh.clone()
+            };
+            let selected_profile =
+                generate_sbpl_profile(&selected_key, &project);
+            assert_eq!(selected_profile.matches(SSH_USER_LOOKUP).count(), 1);
+            for blocked in [
+                Config {
+                    lockdown: Some(true),
+                    ..selected_key.clone()
+                },
+                Config {
+                    browser_profile: Some("soft".into()),
+                    ..selected_key.clone()
+                },
+            ] {
+                let blocked_profile = generate_sbpl_profile(&blocked, &project);
+                assert!(!blocked_profile.contains(SSH_USER_LOOKUP));
+            }
+            let codex_ssh = Config {
+                command: vec!["codex".into()],
+                ..ssh.clone()
+            };
+            let codex_profile = generate_sbpl_profile(&codex_ssh, &project);
+            assert_eq!(
+                codex_profile
+                    .matches("com.apple.system.opendirectoryd.libinfo")
+                    .count(),
+                1
+            );
         }
 
         // The default network posture is offline, so only the socket rule
