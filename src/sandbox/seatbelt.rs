@@ -3621,8 +3621,7 @@ mod tests {
             // outside lockdown and browser mode, and must not duplicate the
             // rule when Codex already emitted it.
             let runtime_sock = format!(
-                "SSH_AUTH_SOCK={}/ai-jail-ssh-{}-1/agent.sock",
-                std::env::temp_dir().display(),
+                "SSH_AUTH_SOCK=/tmp/ai-jail-ssh-{}-1/agent.sock",
                 std::process::id()
             );
             let selected_key = Config {
