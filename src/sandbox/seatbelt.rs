@@ -22,6 +22,13 @@ const SYSTEM_READ_PATHS: &[&str] = &[
     "/dev",
 ];
 
+/// The links `xcode-select` keeps to the selected developer directory. The
+/// lookup tries both.
+const DEVELOPER_DIR_LINKS: &[&str] = &[
+    "/private/var/select/developer_dir",
+    "/private/var/db/xcode_select_link",
+];
+
 pub struct SandboxGuard;
 
 pub fn check() -> Result<(), String> {
@@ -766,6 +773,25 @@ fn push_ancestor_metadata_rules(profile: &mut String, read_paths: &[PathBuf]) {
     }
 }
 
+/// Let a sandboxed process follow the `xcode-select` links that exist: read
+/// the link itself, and stat() the directories above it.
+fn push_developer_dir_link_rules(
+    profile: &mut String,
+    links: &[impl AsRef<Path>],
+) {
+    let links: Vec<PathBuf> = links
+        .iter()
+        .map(|link| link.as_ref().to_path_buf())
+        .filter(|link| link.is_symlink())
+        .collect();
+    for link in &links {
+        let escaped = sbpl_escape(link.to_string_lossy().as_ref());
+        profile
+            .push_str(&format!("(allow file-read* (literal \"{escaped}\"))\n"));
+    }
+    push_ancestor_metadata_rules(profile, &links);
+}
+
 /// Grant read-metadata on a path that *is* a symlink, using the path as
 /// given rather than its resolved target.
 ///
@@ -1249,6 +1275,12 @@ fn push_file_read_section(
     );
     profile
         .push_str("(allow file-read* (literal \"/private/var/select/sh\"))\n");
+    // /usr/bin/git, clang, make, python3 and the like are stubs that look up
+    // the selected developer directory through these links, and fail when one
+    // of them exists but cannot be read. This allows only the links and
+    // stat() of the directories above them; macos_read_paths grants the
+    // bundle of a selected Xcode.app.
+    push_developer_dir_link_rules(profile, DEVELOPER_DIR_LINKS);
     if is_claude {
         // /tmp is a symlink into /private/tmp; push_path_rule
         // canonicalizes every path it emits, so the write grant for
@@ -1611,6 +1643,36 @@ fn application_bundle_root(path: &Path) -> Option<PathBuf> {
     None
 }
 
+/// The Xcode.app selected with `xcode-select`: the whole bundle, as its tools
+/// load frameworks from outside the developer directory. `None` unless every
+/// existing link leads to the same `Contents/Developer` of an Xcode.app, so
+/// that no other target of a link becomes readable. The standalone command
+/// line tools need nothing, as /Library is readable already.
+fn selected_xcode_bundle(links: &[impl AsRef<Path>]) -> Option<PathBuf> {
+    let mut selected: Option<PathBuf> = None;
+    for link in links {
+        let link = link.as_ref();
+        if let Err(error) = std::fs::symlink_metadata(link)
+            && error.kind() == std::io::ErrorKind::NotFound
+        {
+            continue;
+        }
+        let dir = std::fs::canonicalize(link).ok()?;
+        if selected.as_ref().is_some_and(|other| *other != dir) {
+            return None;
+        }
+        selected = Some(dir);
+    }
+
+    let dir = selected?;
+    let bundle = dir.ancestors().nth(2)?;
+    let is_xcode = bundle.extension().is_some_and(|ext| ext == "app")
+        && dir == bundle.join("Contents/Developer")
+        && dir.join("usr/bin/xcodebuild").is_file()
+        && bundle.join("Contents/MacOS/Xcode").is_file();
+    is_xcode.then(|| bundle.to_path_buf())
+}
+
 /// Prepare the real launch's session directory with mode 0700.
 fn macos_session_tmpdir() -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
@@ -1912,6 +1974,10 @@ fn macos_read_paths(config: &Config, project_dir: &Path) -> Vec<PathBuf> {
             // allow in every profile.
             push_unique(canonicalize_or_keep(&pb));
         }
+    }
+
+    if let Some(bundle) = selected_xcode_bundle(DEVELOPER_DIR_LINKS) {
+        push_unique(bundle);
     }
 
     let browser_mode = config.browser_profile().is_some();
@@ -3892,6 +3958,184 @@ mod tests {
         assert!(profile.contains(
             "(allow file-read* (literal \"/private/var/select/sh\"))"
         ));
+    }
+
+    #[test]
+    fn selected_xcode_bundle_needs_links_to_one_xcode() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir()
+            .join(format!("ai-jail-seatbelt-xcode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+
+        let file = |path: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        };
+        for app in ["Xcode.app", "Xcode-beta.app", "Xcode"] {
+            file(&format!("{app}/Contents/MacOS/Xcode"));
+            file(&format!("{app}/Contents/Developer/usr/bin/xcodebuild"));
+        }
+        file("Other.app/Contents/MacOS/Other");
+        file("Other.app/Contents/Developer/usr/bin/xcodebuild");
+        file("Empty.app/Contents/MacOS/Xcode");
+        std::fs::create_dir_all(root.join("Empty.app/Contents/Developer"))
+            .unwrap();
+        file("CommandLineTools/usr/bin/make");
+        symlink(root.join("Xcode.app"), root.join("Renamed.app")).unwrap();
+
+        let links = [root.join("developer_dir"), root.join("select_link")];
+        let xcode = "Xcode.app/Contents/Developer";
+        let beta = "Xcode-beta.app/Contents/Developer";
+        let clt = "CommandLineTools";
+        // Where the two links lead, and the bundle that is readable then.
+        for (targets, bundle) in [
+            ([Some(xcode), Some(xcode)], Some("Xcode.app")),
+            ([Some(xcode), None], Some("Xcode.app")),
+            ([None, Some(beta)], Some("Xcode-beta.app")),
+            // A link to the bundle is resolved.
+            (
+                [Some("Renamed.app/Contents/Developer"), Some(xcode)],
+                Some("Xcode.app"),
+            ),
+            // Standalone command line tools, or nothing selected.
+            ([Some(clt), Some(clt)], None),
+            ([None, Some(clt)], None),
+            ([None, None], None),
+            // The links disagree, or one of them is broken.
+            ([Some(xcode), Some(beta)], None),
+            ([Some(xcode), Some(clt)], None),
+            ([Some(clt), Some(xcode)], None),
+            ([Some(xcode), Some("missing")], None),
+            ([Some("missing"), Some(xcode)], None),
+            // Not the developer directory of an Xcode.app.
+            ([Some("."), Some(".")], None),
+            ([Some("Xcode.app"), None], None),
+            ([Some("Xcode.app/Contents"), None], None),
+            ([Some("Xcode.app/Contents/Developer/usr"), None], None),
+            ([Some("Xcode/Contents/Developer"), None], None),
+            ([Some("Other.app/Contents/Developer"), None], None),
+            ([Some("Empty.app/Contents/Developer"), None], None),
+        ] {
+            for (link, target) in links.iter().zip(targets) {
+                let _ = std::fs::remove_file(link);
+                if let Some(target) = target {
+                    symlink(root.join(target), link).unwrap();
+                }
+            }
+            assert_eq!(
+                selected_xcode_bundle(&links),
+                bundle.map(|name| root.join(name)),
+                "links to {targets:?}"
+            );
+        }
+
+        // A directory in the place of a link is not a selection.
+        for link in &links {
+            let _ = std::fs::remove_file(link);
+        }
+        std::fs::create_dir(&links[0]).unwrap();
+        symlink(root.join(xcode), &links[1]).unwrap();
+        assert_eq!(selected_xcode_bundle(&links), None);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn developer_dir_link_rules_cover_the_directories_above() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir()
+            .join(format!("ai-jail-seatbelt-devlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("db")).unwrap();
+        std::fs::create_dir_all(root.join("select")).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let link = root.join("db/xcode_select_link");
+        let missing = root.join("select/developer_dir");
+        symlink("/Library/Developer/CommandLineTools", &link).unwrap();
+
+        let mut profile = String::new();
+        push_developer_dir_link_rules(&mut profile, &[&missing, &link]);
+
+        let read = |path: &Path| {
+            format!("(allow file-read* (literal \"{}\"))\n", path.display())
+        };
+        let stat = |path: &Path| {
+            format!(
+                "(allow file-read-metadata (literal \"{}\"))\n",
+                path.display()
+            )
+        };
+        assert!(profile.contains(&read(&link)), "{profile}");
+        assert!(profile.contains(&stat(&root.join("db"))), "{profile}");
+        assert!(profile.contains(&stat(&root)), "{profile}");
+        // The directory itself is not readable, and a link that does not
+        // exist adds nothing.
+        assert!(!profile.contains(&read(&root.join("db"))), "{profile}");
+        assert!(!profile.contains("developer_dir"), "{profile}");
+        assert!(!profile.contains(&stat(&root.join("select"))), "{profile}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn selected_xcode_tools_run_in_the_sandbox() {
+        let Some(bundle) = selected_xcode_bundle(DEVELOPER_DIR_LINKS) else {
+            eprintln!("skipped: no Xcode.app is selected");
+            return;
+        };
+        if already_sandboxed() {
+            eprintln!("skipped: already in a sandbox");
+            return;
+        }
+
+        let project = std::env::current_dir().unwrap();
+        for lockdown in [false, true] {
+            let config = Config {
+                command: vec!["bash".into()],
+                lockdown: Some(lockdown),
+                ..Config::default()
+            };
+            let profile = generate_sbpl_profile(&config, &project);
+            let run = |tool: &str, arg: &str| {
+                let output = Command::new("/usr/bin/sandbox-exec")
+                    .args(["-p", &profile, "--", tool, arg])
+                    .env_remove("DEVELOPER_DIR")
+                    .env_remove("TOOLCHAINS")
+                    .output()
+                    .expect("failed to run sandbox-exec");
+                assert!(
+                    output.status.success(),
+                    "{tool} must run with lockdown {lockdown}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                String::from_utf8(output.stdout).unwrap()
+            };
+
+            // /usr/bin/clang is a stub. The clang it starts prints its own
+            // directory, which tells the selected Xcode from the standalone
+            // command line tools.
+            let version = run("/usr/bin/clang", "--version");
+            let installed_dir = version
+                .lines()
+                .find_map(|line| line.strip_prefix("InstalledDir: "))
+                .expect("clang must print its directory");
+            assert!(
+                std::fs::canonicalize(installed_dir)
+                    .unwrap()
+                    .starts_with(&bundle),
+                "clang must run from {}, not {installed_dir} \
+                 (lockdown {lockdown})",
+                bundle.display()
+            );
+            // The standalone command line tools have no working xcodebuild.
+            let version = run("/usr/bin/xcodebuild", "-version");
+            assert!(version.starts_with("Xcode "), "{version}");
+        }
     }
 
     #[test]
