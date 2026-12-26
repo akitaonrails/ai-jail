@@ -773,6 +773,25 @@ fn push_ancestor_metadata_rules(profile: &mut String, read_paths: &[PathBuf]) {
     }
 }
 
+/// Let a sandboxed process follow the `xcode-select` links that exist: read
+/// the link itself, and stat() the directories above it.
+fn push_developer_dir_link_rules(
+    profile: &mut String,
+    links: &[impl AsRef<Path>],
+) {
+    let links: Vec<PathBuf> = links
+        .iter()
+        .map(|link| link.as_ref().to_path_buf())
+        .filter(|link| link.is_symlink())
+        .collect();
+    for link in &links {
+        let escaped = sbpl_escape(link.to_string_lossy().as_ref());
+        profile
+            .push_str(&format!("(allow file-read* (literal \"{escaped}\"))\n"));
+    }
+    push_ancestor_metadata_rules(profile, &links);
+}
+
 /// Grant read-metadata on a path that *is* a symlink, using the path as
 /// given rather than its resolved target.
 ///
@@ -1258,15 +1277,10 @@ fn push_file_read_section(
         .push_str("(allow file-read* (literal \"/private/var/select/sh\"))\n");
     // /usr/bin/git, clang, make, python3 and the like are stubs that look up
     // the selected developer directory through these links, and fail when one
-    // of them exists but cannot be read. This allows only the links;
-    // macos_read_paths grants the bundle of a selected Xcode.app.
-    for link in DEVELOPER_DIR_LINKS {
-        if Path::new(link).is_symlink() {
-            profile.push_str(&format!(
-                "(allow file-read* (literal \"{link}\"))\n"
-            ));
-        }
-    }
+    // of them exists but cannot be read. This allows only the links and
+    // stat() of the directories above them; macos_read_paths grants the
+    // bundle of a selected Xcode.app.
+    push_developer_dir_link_rules(profile, DEVELOPER_DIR_LINKS);
     if is_claude {
         // /tmp is a symlink into /private/tmp; push_path_rule
         // canonicalizes every path it emits, so the write grant for
@@ -4026,6 +4040,44 @@ mod tests {
         std::fs::create_dir(&links[0]).unwrap();
         symlink(root.join(xcode), &links[1]).unwrap();
         assert_eq!(selected_xcode_bundle(&links), None);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn developer_dir_link_rules_cover_the_directories_above() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir()
+            .join(format!("ai-jail-seatbelt-devlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("db")).unwrap();
+        std::fs::create_dir_all(root.join("select")).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let link = root.join("db/xcode_select_link");
+        let missing = root.join("select/developer_dir");
+        symlink("/Library/Developer/CommandLineTools", &link).unwrap();
+
+        let mut profile = String::new();
+        push_developer_dir_link_rules(&mut profile, &[&missing, &link]);
+
+        let read = |path: &Path| {
+            format!("(allow file-read* (literal \"{}\"))\n", path.display())
+        };
+        let stat = |path: &Path| {
+            format!(
+                "(allow file-read-metadata (literal \"{}\"))\n",
+                path.display()
+            )
+        };
+        assert!(profile.contains(&read(&link)), "{profile}");
+        assert!(profile.contains(&stat(&root.join("db"))), "{profile}");
+        assert!(profile.contains(&stat(&root)), "{profile}");
+        // The directory itself is not readable, and a link that does not
+        // exist adds nothing.
+        assert!(!profile.contains(&read(&root.join("db"))), "{profile}");
+        assert!(!profile.contains("developer_dir"), "{profile}");
+        assert!(!profile.contains(&stat(&root.join("select"))), "{profile}");
 
         let _ = std::fs::remove_dir_all(&root);
     }
