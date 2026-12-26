@@ -180,6 +180,8 @@ The broad compatibility choices remain clearly OPEN:
 - Full host GitHub access shares the active host `gh` token.
 - Host container-engine access controls the selected Docker or Podman daemon.
   It can mount host paths and is effectively the daemon owner's full authority.
+  On macOS, the grant uses the resolved Unix socket even with filtered or
+  offline networking. Explicit path restrictions can suppress it.
 - Unrestricted network removes hostname filtering and destination audit
   enforcement. Closing it does not necessarily mean offline: filtered model
   APIs, dependency registries, and manually approved hosts can remain

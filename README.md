@@ -470,6 +470,9 @@ container engine` OPEN grant; no preset enables it. ai-jail checks
 `XDG_RUNTIME_DIR` and `/run/user/<uid>`, common Docker Desktop/Colima paths,
 then rootful Podman and Docker sockets. TCP/SSH endpoints are not mounted. The
 resolved endpoint is forwarded as both `DOCKER_HOST` and `CONTAINER_HOST`.
+On macOS that is the socket's real path, and it stays reachable when the
+network is filtered or off, unless `--deny-path`, `--mask` or `--hide-dotdir`
+covers it.
 `~/.docker` is not broadly mounted; registry credentials are a separate grant.
 `--systemd-user` exposes only explicit user-bus sockets, but can still ask the
 host user manager to run services.
