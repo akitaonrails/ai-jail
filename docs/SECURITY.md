@@ -387,7 +387,10 @@ directories the profile already grants access underneath — for a default run,
 the chain down to the project and to the agent's own install. It is deliberately
 narrower than a blanket `(allow file-read-metadata (subpath "/"))`, which would
 also override the profile's own deny-list and let `stat` answer for `~/.ssh`
-and `~/.aws`.
+and `~/.aws`. The links on the way to each `--map`, `--rw-map` or
+`--overlay-map` path get the same rule, so a map given as a link opens by that
+path. It allows `stat()` and `readlink()` of the link. A link that a deny,
+mask or hidden dotdir covers gets no rule.
 
 Naming the command's PATH entry matters for containment, not only for startup:
 when that node is invisible, `execvp` does not fail, it continues down `PATH`

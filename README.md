@@ -1273,6 +1273,8 @@ macOS has no global filesystem reads, network, or host IPC by default;
 `--agent-state` and other state mounts work on both platforms.
 An Xcode.app selected with `xcode-select` is readable, so its `clang`, `make`,
 and `python3` work.
+A map given as a symlink, such as a `~/.gitconfig` that GNU Stow manages,
+can be opened by the path you gave, unless a deny covers a link on the way.
 Overlay maps are copy-on-write on Linux only; on macOS they are honored as
 read-only maps. `sandbox-exec` is deprecated and neither backend protects
 against kernel/driver vulnerabilities, terminal emulator vulnerabilities, or

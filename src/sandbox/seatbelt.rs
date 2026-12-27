@@ -865,6 +865,99 @@ fn symlink_node_rule_path(path: &Path) -> Option<PathBuf> {
     Some(canonicalize_or_keep(parent).join(name))
 }
 
+/// The symlinks on the way to each map that `macos_read_paths` grants, the
+/// map's own path included. The read grant names only the resolved path,
+/// so a map reached through a link stays unreachable without these.
+///
+/// The walk stops at the first link under a deny. In Seatbelt a
+/// `file-read-metadata` allow outranks a `file-read*` deny, wherever each
+/// sits in the profile, so a rule for that link would undo the deny for it.
+fn map_symlink_nodes(config: &Config, deny_paths: &[PathBuf]) -> Vec<PathBuf> {
+    // A deny that names a link covers the link, as named here, and its
+    // target.
+    let denied: Vec<PathBuf> = deny_paths
+        .iter()
+        .filter(|path| !path.as_os_str().is_empty())
+        .flat_map(|path| {
+            let node = symlink_node_rule_path(path)
+                .unwrap_or_else(|| path.to_path_buf());
+            [node, canonicalize_or_keep(path)]
+        })
+        .collect();
+    let ro_sources = config
+        .ro_maps
+        .iter()
+        .map(|map| crate::config::map_source(map))
+        .chain(config.overlay_maps.iter().cloned())
+        .filter(|source| super::path_exists(source));
+    let sources = config
+        .rw_maps
+        .iter()
+        .map(|map| crate::config::map_source(map))
+        .chain(ro_sources);
+    let mut nodes = Vec::new();
+    for source in sources {
+        for node in symlink_nodes(&source) {
+            if denied.iter().any(|path| node.starts_with(path)) {
+                break;
+            }
+            // push_file_read_section already names these three.
+            let static_link = ["/etc", "/tmp", "/var"]
+                .iter()
+                .any(|link| node == Path::new(link));
+            if !static_link && !nodes.contains(&node) {
+                nodes.push(node);
+            }
+        }
+    }
+    nodes
+}
+
+/// Every symlink met while resolving `path`, named the way Seatbelt checks
+/// it: the resolved directory above it, then its own name. The walk stops
+/// where the lookup would fail: at a component that does not exist, or at
+/// one that is not a directory with more of the path still to go.
+fn symlink_nodes(path: &Path) -> Vec<PathBuf> {
+    use std::path::Component;
+
+    let mut nodes = Vec::new();
+    if !path.is_absolute() {
+        return nodes;
+    }
+    let mut pending = path.to_path_buf();
+    // Darwin follows at most 32 links (MAXSYMLINKS) in one lookup.
+    'resolve: for _ in 0..=32 {
+        let mut resolved = PathBuf::new();
+        let mut components = pending.components();
+        while let Some(component) = components.next() {
+            if component == Component::ParentDir {
+                resolved.pop();
+            } else {
+                resolved.push(component);
+            }
+            let Ok(metadata) = resolved.symlink_metadata() else {
+                break 'resolve;
+            };
+            if metadata.is_symlink() {
+                let Ok(target) = resolved.read_link() else {
+                    break 'resolve;
+                };
+                nodes.push(resolved.clone());
+                resolved.pop();
+                pending = resolved.join(target).join(components.as_path());
+                continue 'resolve;
+            }
+            if !components.as_path().as_os_str().is_empty()
+                && !metadata.is_dir()
+            {
+                break 'resolve;
+            }
+        }
+        break;
+    }
+    nodes
+}
+
 /// Sections that don't depend on filesystem policy. Always emitted first so
 /// the file structure is predictable across modes.
 fn push_static_sections(
@@ -1354,7 +1447,19 @@ fn push_file_read_section(
             push_symlink_node_rule(profile, &p);
         }
     }
-    push_ancestor_metadata_rules(profile, &read_paths);
+    // Maps lose their symlink nodes the same way. The child opens a map by
+    // the path the user gave, and that path is often a link a dotfile
+    // manager made, such as `~/.gitconfig`.
+    let map_links = map_symlink_nodes(config, deny_paths);
+    for link in &map_links {
+        let escaped = sbpl_escape(link.to_string_lossy().as_ref());
+        profile.push_str(&format!(
+            "(allow file-read-metadata (literal \"{escaped}\"))\n"
+        ));
+    }
+    let walked: Vec<PathBuf> =
+        read_paths.iter().chain(&map_links).cloned().collect();
+    push_ancestor_metadata_rules(profile, &walked);
     profile.push('\n');
     for deny_path in deny_paths {
         push_path_rule(profile, "deny", "file-read*", deny_path);
@@ -2484,6 +2589,97 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn maps_given_as_symlinks_are_reachable_by_that_path() {
+        // The child opens a map by the path the user gave, often a link a
+        // dotfile manager made. The read grant names only the target, so
+        // every link on the way needs its own rule, as a PATH entry does.
+        let _env = ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir()
+            .join(format!("ai-jail-seatbelt-map-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("home/dotfiles/nvim")).unwrap();
+        std::fs::create_dir_all(root.join("home/.config")).unwrap();
+        std::fs::create_dir_all(root.join("project")).unwrap();
+        std::fs::create_dir_all(root.join("chain/a")).unwrap();
+        std::fs::create_dir_all(root.join("chain/b")).unwrap();
+        std::fs::create_dir_all(root.join("chain/c")).unwrap();
+        // Canonical like the profile: /var -> /private/var on macOS.
+        let root = std::fs::canonicalize(&root).unwrap();
+        let home = root.join("home");
+        let project = root.join("project");
+        std::fs::write(home.join("dotfiles/gitconfig"), "[user]\n").unwrap();
+        std::fs::write(home.join("dotfiles/nvim/init.lua"), "").unwrap();
+        std::fs::write(home.join("dotfiles/rwfile"), "").unwrap();
+        std::fs::write(root.join("chain/c/file"), "").unwrap();
+        // Relative links, as GNU Stow makes them.
+        use std::os::unix::fs::symlink;
+        let gitconfig = home.join(".gitconfig");
+        symlink("dotfiles/gitconfig", &gitconfig).unwrap();
+        let nvim = home.join(".config/nvim");
+        symlink("../dotfiles/nvim", &nvim).unwrap();
+        let rwfile = home.join(".rwfile");
+        symlink("dotfiles/rwfile", &rwfile).unwrap();
+        // A link to a path that runs through another link.
+        let chained = root.join("chain/a/link");
+        symlink("../b/dir/file", &chained).unwrap();
+        let chain_dir = root.join("chain/b/dir");
+        symlink("../c", &chain_dir).unwrap();
+        let _home = EnvVarGuard::set("HOME", home.as_os_str());
+
+        let init = nvim.join("init.lua");
+        let config = Config {
+            command: vec!["bash".into()],
+            no_mise: Some(true),
+            ro_maps: vec![gitconfig.clone(), init.clone(), chained.clone()],
+            rw_maps: vec![rwfile.clone()],
+            ..Config::default()
+        };
+        let profile = generate_sbpl_profile(&config, &project);
+        for link in [&gitconfig, &nvim, &rwfile, &chained, &chain_dir] {
+            let rule = format!(
+                "(allow file-read-metadata (literal \"{}\"))",
+                link.display()
+            );
+            assert!(profile.contains(&rule), "missing {rule}:\n{profile}");
+        }
+
+        // A deny on the directory that holds a link still wins: no rule
+        // names the link or that directory.
+        let denied = generate_sbpl_profile(
+            &Config {
+                deny_paths: vec![home.join(".config")],
+                ..config.clone()
+            },
+            &project,
+        );
+        for path in [&nvim, &home.join(".config")] {
+            let rule = format!("(literal \"{}\")", path.display());
+            assert!(!denied.contains(&rule), "unexpected {rule}:\n{denied}");
+        }
+
+        if Path::new("/usr/bin/sandbox-exec").is_file() && !already_sandboxed()
+        {
+            for link in [&gitconfig, &init, &chained] {
+                assert!(
+                    run_with_profile(&profile, "/bin/cat", link),
+                    "reading {} must be allowed",
+                    link.display()
+                );
+            }
+            assert!(
+                run_with_profile(&profile, "/usr/bin/touch", &rwfile),
+                "writing through the --rw-map link must be allowed"
+            );
+            assert!(
+                !run_with_profile(&denied, "/bin/cat", &init),
+                "a deny on the link's directory must still win"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
