@@ -2192,7 +2192,7 @@ fn run(
         if let Err(error) = &limits_check {
             output::warn(&format!("{error}; a launch would be refused"));
         }
-        if let Some(note) = sandbox::backend_note() {
+        if let Ok(Some(note)) = sandbox::check() {
             output::warn(&note);
         }
         return Ok(0);
@@ -2280,10 +2280,10 @@ fn run(
     }
     let config = launch_runner.config();
     // Check sandbox tool is available
-    sandbox::check()?;
+    let backend_note = sandbox::check()?;
     sandbox::check_not_nested(cli.dry_run)?;
     if cli.verbose
-        && let Some(note) = sandbox::backend_note()
+        && let Some(note) = backend_note
     {
         output::warn(&note);
     }

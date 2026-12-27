@@ -1685,10 +1685,12 @@ fn selected_xcode_bundle(links: &[impl AsRef<Path>]) -> Option<PathBuf> {
     let mut selected: Option<PathBuf> = None;
     for link in links {
         let link = link.as_ref();
-        if let Err(error) = std::fs::symlink_metadata(link)
-            && error.kind() == std::io::ErrorKind::NotFound
-        {
-            continue;
+        match std::fs::symlink_metadata(link) {
+            Ok(metadata) if metadata.is_symlink() => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                continue;
+            }
+            _ => return None,
         }
         let dir = std::fs::canonicalize(link).ok()?;
         if selected.as_ref().is_some_and(|other| *other != dir) {
@@ -4221,6 +4223,11 @@ mod tests {
         std::fs::create_dir(&links[0]).unwrap();
         symlink(root.join(xcode), &links[1]).unwrap();
         assert_eq!(selected_xcode_bundle(&links), None);
+
+        let directory_selection = root.join("Plain.app/Contents/Developer");
+        file("Plain.app/Contents/MacOS/Xcode");
+        file("Plain.app/Contents/Developer/usr/bin/xcodebuild");
+        assert_eq!(selected_xcode_bundle(&[directory_selection]), None);
 
         let _ = std::fs::remove_dir_all(&root);
     }

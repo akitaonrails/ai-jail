@@ -1874,27 +1874,14 @@ pub fn apply_seccomp(config: &Config, verbose: bool) -> Result<(), String> {
     }
 }
 
-pub fn check() -> Result<(), String> {
+pub fn check() -> Result<Option<String>, String> {
     #[cfg(target_os = "linux")]
     {
         bwrap::check()
     }
     #[cfg(target_os = "macos")]
     {
-        seatbelt::check()
-    }
-}
-
-/// Something worth knowing about an installed backend that works; see
-/// `bwrap::backend_note`. Nothing on macOS.
-pub fn backend_note() -> Option<String> {
-    #[cfg(target_os = "linux")]
-    {
-        bwrap::backend_note()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        None
+        seatbelt::check().map(|()| None)
     }
 }
 

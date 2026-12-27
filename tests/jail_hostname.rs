@@ -8,8 +8,11 @@ use common::{assert_ok, run_in};
 #[test]
 fn every_source_of_the_host_name_agrees() {
     require_bwrap!();
-    if !std::path::Path::new("/etc/hostname").exists() {
-        eprintln!("SKIPPED: this host has no /etc/hostname");
+    if !std::path::Path::new("/etc/hostname")
+        .symlink_metadata()
+        .is_ok_and(|metadata| metadata.is_file())
+    {
+        eprintln!("SKIPPED: this host has no regular /etc/hostname file");
         return;
     }
     let out = run_in(

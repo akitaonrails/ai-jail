@@ -2,7 +2,9 @@ use crate::config::{Config, MapSpec};
 use crate::output;
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{
+    FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt,
+};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -994,14 +996,13 @@ fn new_private_file(
             format!("{prefix}.{}.{}.{}", std::process::id(), nonce, attempt);
         let path = tmp.join(name);
 
-        match OpenOptions::new().create_new(true).write(true).open(&path) {
-            Ok(file) => {
-                let _ = std::fs::set_permissions(
-                    &path,
-                    std::fs::Permissions::from_mode(0o600),
-                );
-                return Ok((path, file));
-            }
+        match OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(file) => return Ok((path, file)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => {
                 return Err(format!("Failed to create {what}: {e}"));
@@ -1052,19 +1053,12 @@ fn old_bwrap_note(version_output: &str) -> Option<String> {
     ))
 }
 
-/// A note about the installed bubblewrap, or `None` when there is nothing
-/// to say. Never a refusal: distributions carry fixes without changing the
-/// version, so the number alone does not prove that one is missing.
-pub fn backend_note() -> Option<String> {
-    let bwrap = bwrap_binary_path().ok()?;
-    let out = Command::new(&bwrap).arg("--version").output().ok()?;
-    old_bwrap_note(&String::from_utf8_lossy(&out.stdout))
-}
-
-pub fn check() -> Result<(), String> {
+pub fn check() -> Result<Option<String>, String> {
     let bwrap = bwrap_binary_path()?;
     match Command::new(&bwrap).arg("--version").output() {
-        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) if out.status.success() => {
+            Ok(old_bwrap_note(&String::from_utf8_lossy(&out.stdout)))
+        }
         Ok(_) => Err(format!(
             "bwrap found at {} but returned an error. Check your installation.",
             bwrap.display()
@@ -1093,28 +1087,33 @@ pub fn prepare() -> Result<SandboxGuard, String> {
     let empty_path = new_empty_file()?;
     let deny_file_path = new_deny_file()?;
     let deny_dir_path = new_deny_dir()?;
-    let hostname_file = new_hostname_file()?;
 
-    Ok(SandboxGuard {
+    let mut guard = SandboxGuard {
         hosts_path: path,
         hosts_dest,
-        hostname_file,
+        hostname_file: None,
         resolv_path,
         resolv_dest,
         resolv_intermediate_dest,
         empty_path,
         deny_file_path,
         deny_dir_path,
-    })
+    };
+    guard.hostname_file = new_hostname_file(Path::new("/etc/hostname"))?;
+    Ok(guard)
 }
 
-/// The sandbox's `/etc/hostname`, with the path it covers: the target when
-/// the host's is a symlink, as for `/etc/hosts`. Without it the file bound
-/// with the rest of `/etc` names the host while `uname -n` says otherwise.
-fn new_hostname_file() -> Result<Option<(PathBuf, PathBuf)>, String> {
-    let Ok(dest) = std::fs::canonicalize("/etc/hostname") else {
+/// Replace a regular hostname file at its own path. A symlink may point to a
+/// shared file or outside the sandbox's base mounts.
+fn new_hostname_file(
+    dest: &Path,
+) -> Result<Option<(PathBuf, PathBuf)>, String> {
+    if !dest
+        .symlink_metadata()
+        .is_ok_and(|metadata| metadata.is_file())
+    {
         return Ok(None);
-    };
+    }
     let (path, mut file) =
         new_private_file("ai-jail-hostname", "temp hostname file")?;
     file.write_all(format!("{JAIL_HOSTNAME}\n").as_bytes())
@@ -1123,7 +1122,7 @@ fn new_hostname_file() -> Result<Option<(PathBuf, PathBuf)>, String> {
             let _ = std::fs::remove_file(&path);
             format!("Failed to write temp hostname file: {e}")
         })?;
-    Ok(Some((path, dest)))
+    Ok(Some((path, dest.to_path_buf())))
 }
 
 fn resolved_hosts_dest() -> PathBuf {
@@ -9681,18 +9680,30 @@ mod tests {
     #[test]
     fn prepare_names_the_jail_in_hostname_and_removes_the_file() {
         let guard = prepare().unwrap();
-        let host = std::fs::canonicalize("/etc/hostname").ok();
+        let host = Path::new("/etc/hostname");
         let Some((src, dest)) = guard.hostname_mount() else {
-            assert!(host.is_none(), "only a host without the file gets none");
+            assert!(!host.symlink_metadata().is_ok_and(|meta| meta.is_file()));
             return;
         };
         assert_eq!(std::fs::read_to_string(src).unwrap(), "ai-sandbox\n");
-        assert_eq!(Some(dest.to_path_buf()), host);
+        assert_eq!(dest, host);
         let mode = std::fs::metadata(src).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600, "owner-only, like the hosts file");
         let src = src.to_path_buf();
         drop(guard);
         assert!(!src.exists(), "the guard removes it");
+    }
+
+    #[test]
+    fn hostname_mount_skips_missing_files_and_symlinks() {
+        let (path, _file) =
+            new_private_file("hostname-test", "hostname fixture").unwrap();
+        let link = path.with_extension("link");
+        assert!(new_hostname_file(&link).unwrap().is_none());
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(new_hostname_file(&link).unwrap().is_none());
+        std::fs::remove_file(link).unwrap();
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
