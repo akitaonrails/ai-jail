@@ -339,7 +339,7 @@ impl MountSet {
             "--unshare-uts".into(),
             "--unshare-ipc".into(),
             "--hostname".into(),
-            "ai-sandbox".into(),
+            JAIL_HOSTNAME.into(),
         ];
 
         if lockdown || should_use_new_session() {
@@ -535,6 +535,8 @@ fn login_name_env(env_pass: &[String]) -> Vec<(&'static str, String)> {
 
 struct MountSources<'a> {
     hosts_mount: (&'a Path, &'a Path),
+    /// The sandbox's `/etc/hostname` and the host path it covers.
+    hostname_mount: Option<(&'a Path, &'a Path)>,
     resolv_mount: Option<(&'a Path, &'a Path)>,
     resolv_intermediate_mount: Option<(&'a Path, &'a Path)>,
     empty_path: &'a Path,
@@ -550,6 +552,7 @@ impl<'a> MountSources<'a> {
     fn from_guard(guard: &'a SandboxGuard) -> Self {
         Self {
             hosts_mount: guard.hosts_mount(),
+            hostname_mount: guard.hostname_mount(),
             resolv_mount: guard.resolv_mount(),
             resolv_intermediate_mount: guard.resolv_intermediate_mount(),
             empty_path: guard.empty_path(),
@@ -567,6 +570,7 @@ impl<'a> MountSources<'a> {
     ) -> Self {
         Self {
             hosts_mount,
+            hostname_mount: None,
             resolv_mount,
             resolv_intermediate_mount: None,
             empty_path,
@@ -577,6 +581,9 @@ impl<'a> MountSources<'a> {
     }
 }
 
+/// The sandbox's host name: `uname -n`, `/etc/hosts` and `/etc/hostname`.
+const JAIL_HOSTNAME: &str = "ai-sandbox";
+
 pub struct SandboxGuard {
     hosts_path: PathBuf,
     /// Where to mount the private hosts file inside the sandbox.
@@ -584,6 +591,9 @@ pub struct SandboxGuard {
     /// target so the symlink inherited from --ro-bind /etc resolves.
     /// If it is a regular file, this is /etc/hosts itself.
     hosts_dest: PathBuf,
+    /// The sandbox's `/etc/hostname` and the host path it covers. `None`
+    /// when the host has no such file.
+    hostname_file: Option<(PathBuf, PathBuf)>,
     resolv_path: Option<PathBuf>,
     /// Where to mount the resolv temp file inside the sandbox.
     /// If /etc/resolv.conf is a symlink, this is the symlink target
@@ -609,6 +619,12 @@ impl SandboxGuard {
 
     fn hosts_mount(&self) -> (&Path, &Path) {
         (&self.hosts_path, &self.hosts_dest)
+    }
+
+    fn hostname_mount(&self) -> Option<(&Path, &Path)> {
+        self.hostname_file
+            .as_ref()
+            .map(|(src, dest)| (src.as_path(), dest.as_path()))
     }
 
     fn resolv_mount(&self) -> Option<(&Path, &Path)> {
@@ -641,6 +657,9 @@ impl SandboxGuard {
 impl Drop for SandboxGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.hosts_path);
+        if let Some((ref p, _)) = self.hostname_file {
+            let _ = std::fs::remove_file(p);
+        }
         if let Some(ref p) = self.resolv_path {
             let _ = std::fs::remove_file(p);
         }
@@ -656,6 +675,7 @@ impl SandboxGuard {
         SandboxGuard {
             hosts_path: path,
             hosts_dest: PathBuf::from("/etc/hosts"),
+            hostname_file: None,
             resolv_path: None,
             resolv_dest: None,
             resolv_intermediate_dest: None,
@@ -955,6 +975,15 @@ fn trusted_binary_metadata(
 }
 
 fn new_hosts_file() -> Result<(PathBuf, std::fs::File), String> {
+    new_private_file("bwrap-hosts", "temp hosts file")
+}
+
+/// An owner-only tempfile named `<prefix>.<pid>.<nonce>.<attempt>`, created
+/// exclusively so no other process can have placed it first.
+fn new_private_file(
+    prefix: &str,
+    what: &str,
+) -> Result<(PathBuf, std::fs::File), String> {
     let tmp = std::env::temp_dir();
 
     for attempt in 0..128_u32 {
@@ -962,7 +991,7 @@ fn new_hosts_file() -> Result<(PathBuf, std::fs::File), String> {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         let name =
-            format!("bwrap-hosts.{}.{}.{}", std::process::id(), nonce, attempt);
+            format!("{prefix}.{}.{}.{}", std::process::id(), nonce, attempt);
         let path = tmp.join(name);
 
         match OpenOptions::new().create_new(true).write(true).open(&path) {
@@ -975,15 +1004,14 @@ fn new_hosts_file() -> Result<(PathBuf, std::fs::File), String> {
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => {
-                return Err(format!("Failed to create temp hosts file: {e}"));
+                return Err(format!("Failed to create {what}: {e}"));
             }
         }
     }
 
-    Err(
-        "Failed to create unique temp hosts file after multiple attempts"
-            .into(),
-    )
+    Err(format!(
+        "Failed to create unique {what} after multiple attempts"
+    ))
 }
 
 pub fn check() -> Result<(), String> {
@@ -1004,10 +1032,11 @@ pub fn check() -> Result<(), String> {
 pub fn prepare() -> Result<SandboxGuard, String> {
     let (path, mut file) = new_hosts_file()?;
     let hosts_dest = resolved_hosts_dest();
-    let contents =
-        b"127.0.0.1 localhost ai-sandbox\n::1       localhost ai-sandbox\n";
+    let contents = format!(
+        "127.0.0.1 localhost {JAIL_HOSTNAME}\n::1       localhost {JAIL_HOSTNAME}\n"
+    );
 
-    file.write_all(contents)
+    file.write_all(contents.as_bytes())
         .map_err(|e| format!("Failed to create temp hosts file: {e}"))?;
     file.sync_all()
         .map_err(|e| format!("Failed to sync temp hosts file: {e}"))?;
@@ -1017,10 +1046,12 @@ pub fn prepare() -> Result<SandboxGuard, String> {
     let empty_path = new_empty_file()?;
     let deny_file_path = new_deny_file()?;
     let deny_dir_path = new_deny_dir()?;
+    let hostname_file = new_hostname_file()?;
 
     Ok(SandboxGuard {
         hosts_path: path,
         hosts_dest,
+        hostname_file,
         resolv_path,
         resolv_dest,
         resolv_intermediate_dest,
@@ -1028,6 +1059,24 @@ pub fn prepare() -> Result<SandboxGuard, String> {
         deny_file_path,
         deny_dir_path,
     })
+}
+
+/// The sandbox's `/etc/hostname`, with the path it covers: the target when
+/// the host's is a symlink, as for `/etc/hosts`. Without it the file bound
+/// with the rest of `/etc` names the host while `uname -n` says otherwise.
+fn new_hostname_file() -> Result<Option<(PathBuf, PathBuf)>, String> {
+    let Ok(dest) = std::fs::canonicalize("/etc/hostname") else {
+        return Ok(None);
+    };
+    let (path, mut file) =
+        new_private_file("ai-jail-hostname", "temp hostname file")?;
+    file.write_all(format!("{JAIL_HOSTNAME}\n").as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&path);
+            format!("Failed to write temp hostname file: {e}")
+        })?;
+    Ok(Some((path, dest)))
 }
 
 fn resolved_hosts_dest() -> PathBuf {
@@ -2384,12 +2433,22 @@ fn discover_mounts_full(
         (vec![], vec![])
     };
     let mounts = MountSet {
-        base: discover_base(
-            sources.hosts_mount,
-            sources.resolv_mount,
-            sources.resolv_intermediate_mount,
-            verbose,
-        ),
+        base: {
+            let mut base = discover_base(
+                sources.hosts_mount,
+                sources.resolv_mount,
+                sources.resolv_intermediate_mount,
+                verbose,
+            );
+            // After the /etc bind it covers.
+            if let Some((src, dest)) = sources.hostname_mount {
+                base.push(Mount::FileRoBind {
+                    src: src.into(),
+                    dest: dest.into(),
+                });
+            }
+            base
+        },
         sys_masks: {
             let mut masks = discover_sys_masks(lockdown);
             if (!display_mounts.is_empty() || !systemd_mounts.is_empty())
@@ -9570,6 +9629,23 @@ mod tests {
         let meta = std::fs::metadata(guard.hosts_path()).unwrap();
         let mode = meta.permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn prepare_names_the_jail_in_hostname_and_removes_the_file() {
+        let guard = prepare().unwrap();
+        let host = std::fs::canonicalize("/etc/hostname").ok();
+        let Some((src, dest)) = guard.hostname_mount() else {
+            assert!(host.is_none(), "only a host without the file gets none");
+            return;
+        };
+        assert_eq!(std::fs::read_to_string(src).unwrap(), "ai-sandbox\n");
+        assert_eq!(Some(dest.to_path_buf()), host);
+        let mode = std::fs::metadata(src).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "owner-only, like the hosts file");
+        let src = src.to_path_buf();
+        drop(guard);
+        assert!(!src.exists(), "the guard removes it");
     }
 
     #[test]
