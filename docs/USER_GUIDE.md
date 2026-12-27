@@ -570,17 +570,21 @@ edit `.git/hooks/`, `.git/config`, or `.gitmodules`. Enable `Protect .git hooks
 & config` in **Additional capabilities**, pass `--protect-git-metadata`, or set
 `protect_git_metadata = true` in `~/.config/ai-jail/config.toml` (or in project
 constraints) to deny writes to `.git/hooks`, `.git/config`, `config.worktree`,
-`.git/commondir`, linked-worktree `.git` pointer files, and `.gitmodules` (plus
-linked-worktree metadata under `--worktree`) while keeping `.git/objects`,
-`.git/refs`, `HEAD`, and `index` writable for normal commits. Pass
-`--no-protect-git-metadata` on the CLI (or `protect_git_metadata = false` in
-trusted config) to turn it off for a trusted maintenance session; untrusted
+`.git/commondir`, `.git/modules/**`, `.git/worktrees/*`, linked-worktree and
+submodule `.git` pointer files, existing nested `<subdir>/.git` metadata, and
+`.gitmodules` (plus linked-worktree metadata under `--worktree`) while keeping
+`.git/objects`, `.git/refs`, `HEAD`, and `index` writable for normal commits.
+Pass `--no-protect-git-metadata` on the CLI (or `protect_git_metadata = false`
+in trusted config) to turn it off for a trusted maintenance session; untrusted
 project policy can enable the restriction, never disable a global
 `protect_git_metadata = true`. On macOS, Seatbelt regex rules also cover absent
-paths, worktree `.git` files, and `.git` renames; on Linux, read-only bind
-mounts and a mountpoint pin on `.git` block in-place edits, file replacement,
-and renaming `.git` in existing repositories (use `--map .git` / `--ro-map .git`
-or `--lockdown` when untrusted code must not write anywhere inside `.git`).
+paths, submodules, worktree `.git` files, and `.git` renames; on Linux,
+read-only bind mounts (initializing absent `config.worktree` and `commondir`)
+and mountpoint pins block in-place edits, file replacement, and renaming `.git`
+or existing submodules/nested repositories (on Linux, bind mounts cannot block
+creating a brand-new nested repository inside a writable checkout — use host
+`git status --ignore-submodules=all`, `--map .git` / `--ro-map .git`, or
+`--lockdown` when untrusted code must not create new repository metadata).
 
 ## Linked worktrees
 

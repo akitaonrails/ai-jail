@@ -1099,6 +1099,301 @@ pub(crate) fn discover_git_worktree_paths(
     }
 }
 
+/// Discover submodule git directories under `<git_dir>/modules/**` and sibling
+/// linked-worktree directories under `<git_dir>/worktrees/*` without following
+/// symlinks. Returns deduplicated, sorted real directory paths.
+pub(crate) fn discover_git_sub_dirs(git_dir: &Path) -> Vec<PathBuf> {
+    const MAX_DEPTH: usize = 16;
+    const MAX_ENTRIES: usize = 512;
+
+    let mut dirs = Vec::new();
+    let mut visited = 0usize;
+    collect_git_sub_dirs(
+        git_dir,
+        0,
+        MAX_DEPTH,
+        MAX_ENTRIES,
+        &mut visited,
+        &mut dirs,
+    );
+    dirs.sort();
+    dirs.dedup();
+    dirs
+}
+
+fn is_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| {
+        meta.file_type().is_dir() && !meta.file_type().is_symlink()
+    })
+}
+
+fn looks_like_git_dir(dir: &Path) -> bool {
+    ["HEAD", "config", "hooks", "objects"]
+        .iter()
+        .any(|name| std::fs::symlink_metadata(dir.join(name)).is_ok())
+}
+
+fn collect_git_sub_dirs(
+    git_dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    max_entries: usize,
+    visited: &mut usize,
+    out: &mut Vec<PathBuf>,
+) {
+    if depth >= max_depth || *visited >= max_entries {
+        return;
+    }
+    let modules = git_dir.join("modules");
+    if is_real_dir(&modules) {
+        collect_modules_tree(
+            &modules,
+            depth + 1,
+            max_depth,
+            max_entries,
+            visited,
+            out,
+        );
+    }
+    let worktrees = git_dir.join("worktrees");
+    if is_real_dir(&worktrees)
+        && let Ok(entries) = std::fs::read_dir(&worktrees)
+    {
+        let mut children: Vec<PathBuf> =
+            entries.flatten().map(|entry| entry.path()).collect();
+        children.sort();
+        for child in children {
+            if *visited >= max_entries {
+                break;
+            }
+            if !is_real_dir(&child) {
+                continue;
+            }
+            *visited += 1;
+            out.push(child.clone());
+            collect_git_sub_dirs(
+                &child,
+                depth + 1,
+                max_depth,
+                max_entries,
+                visited,
+                out,
+            );
+        }
+    }
+}
+
+fn collect_modules_tree(
+    dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    max_entries: usize,
+    visited: &mut usize,
+    out: &mut Vec<PathBuf>,
+) {
+    if depth >= max_depth || *visited >= max_entries {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut children: Vec<PathBuf> =
+        entries.flatten().map(|entry| entry.path()).collect();
+    children.sort();
+    for child in children {
+        if *visited >= max_entries {
+            break;
+        }
+        if !is_real_dir(&child) {
+            continue;
+        }
+        *visited += 1;
+        if looks_like_git_dir(&child) {
+            out.push(child.clone());
+            collect_git_sub_dirs(
+                &child,
+                depth + 1,
+                max_depth,
+                max_entries,
+                visited,
+                out,
+            );
+        } else {
+            collect_modules_tree(
+                &child,
+                depth + 1,
+                max_depth,
+                max_entries,
+                visited,
+                out,
+            );
+        }
+    }
+}
+
+/// Discover existing nested `<subdir>/.git` entries (both submodule pointer
+/// files and nested repository `.git` directories) inside `project_dir`
+/// without following symlinks. Combines `.gitmodules` `path = ...` entries
+/// with a bounded directory walk.
+pub(crate) fn discover_nested_project_git_entries(
+    project_dir: &Path,
+) -> Vec<PathBuf> {
+    const MAX_GITMODULES_BYTES: u64 = 256 * 1024;
+    const MAX_WALK_DEPTH: usize = 6;
+    const MAX_WALK_DIRS: usize = 2048;
+
+    let mut entries = Vec::new();
+
+    // 1. Submodule paths declared in `<project>/.gitmodules`, verified
+    //    component-by-component with no `..` and no symlink hops.
+    let gitmodules = project_dir.join(".gitmodules");
+    if let Ok(meta) = std::fs::symlink_metadata(&gitmodules)
+        && meta.file_type().is_file()
+        && !meta.file_type().is_symlink()
+        && meta.len() <= MAX_GITMODULES_BYTES
+        && let Ok(contents) = std::fs::read_to_string(&gitmodules)
+    {
+        for rel in parse_gitmodules_paths(&contents) {
+            if let Some(sub_dir) =
+                resolve_real_subpath_in_root(project_dir, &rel)
+            {
+                let sub_git = sub_dir.join(".git");
+                if std::fs::symlink_metadata(&sub_git).is_ok() {
+                    entries.push(sub_git);
+                }
+            }
+        }
+    }
+
+    // 2. Bounded walk for existing nested repositories and unregistered
+    //    submodules inside `project_dir`.
+    let mut visited = 0usize;
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back((project_dir.to_path_buf(), 0usize));
+    while let Some((dir, depth)) = queue.pop_front() {
+        if depth >= MAX_WALK_DEPTH || visited >= MAX_WALK_DIRS {
+            break;
+        }
+        let Ok(read_dir) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut children: Vec<PathBuf> =
+            read_dir.flatten().map(|entry| entry.path()).collect();
+        children.sort();
+        for child in children {
+            if visited >= MAX_WALK_DIRS {
+                break;
+            }
+            if child.file_name() == Some(OsStr::new(".git")) {
+                if dir != project_dir {
+                    entries.push(child);
+                }
+                continue;
+            }
+            if !is_real_dir(&child) {
+                continue;
+            }
+            visited += 1;
+            let nested_git = child.join(".git");
+            if std::fs::symlink_metadata(&nested_git).is_ok() {
+                entries.push(nested_git);
+            }
+            if depth + 1 < MAX_WALK_DEPTH {
+                queue.push_back((child, depth + 1));
+            }
+        }
+    }
+
+    entries.sort();
+    entries.dedup();
+    entries
+}
+
+fn parse_gitmodules_paths(contents: &str) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with('#')
+            || trimmed.starts_with(';')
+            || trimmed.starts_with('[')
+        {
+            continue;
+        }
+        let Some((key, raw_value)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if !key.trim().eq_ignore_ascii_case("path") {
+            continue;
+        }
+        let value = raw_value.trim();
+        let unquoted = if value.len() >= 2
+            && value.starts_with('"')
+            && value.ends_with('"')
+        {
+            value[1..value.len() - 1]
+                .replace("\\\"", "\"")
+                .replace("\\\\", "\\")
+        } else {
+            value.to_string()
+        };
+        if !unquoted.is_empty() {
+            paths.push(PathBuf::from(unquoted));
+        }
+    }
+    paths
+}
+
+fn resolve_real_subpath_in_root(root: &Path, rel: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+
+    let mut current = root.to_path_buf();
+    let mut has_normal = false;
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(part) => {
+                has_normal = true;
+                current.push(part);
+                if !is_real_dir(&current) {
+                    return None;
+                }
+            }
+            Component::CurDir => {}
+            Component::RootDir
+            | Component::ParentDir
+            | Component::Prefix(_) => {
+                return None;
+            }
+        }
+    }
+    has_normal.then_some(current)
+}
+
+/// Collect every real non-symlink directory strictly below `root` down to and
+/// including `target`, in parent-before-child order, deduplicated into `out`.
+pub(crate) fn collect_ancestor_dirs_between(
+    root: &Path,
+    target: &Path,
+    out: &mut Vec<PathBuf>,
+) {
+    let Ok(rel) = target.strip_prefix(root) else {
+        return;
+    };
+    let mut current = root.to_path_buf();
+    for comp in rel.components() {
+        let std::path::Component::Normal(part) = comp else {
+            return;
+        };
+        current.push(part);
+        if !is_real_dir(&current) {
+            return;
+        }
+        if !out.contains(&current) {
+            out.push(current.clone());
+        }
+    }
+}
+
 /// Main repository root of a linked worktree rooted at `project_dir`.
 ///
 /// Builds on `validate_linked_git_worktree`, so every structural check
@@ -4247,6 +4542,80 @@ mod tests {
         // `..` after an absent segment is never lexically collapsed.
         let unresolvable = link.join("absent/../x");
         assert_eq!(canonicalize_existing_prefix(&unresolvable), unresolvable);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn discover_git_sub_dirs_and_nested_entries_cover_submodules_and_reject_escapes()
+     {
+        let root = std::env::temp_dir().join(format!(
+            "ai-jail-git-sub-dirs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let project = root.join("project");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(outside.join(".git")).unwrap();
+
+        // Nested submodule git dirs and sibling worktree dir under `.git`.
+        let outer_mod = project.join(".git/modules/vendor/outer");
+        let inner_mod = outer_mod.join("modules/inner");
+        let wt_dir = project.join(".git/worktrees/other");
+        std::fs::create_dir_all(outer_mod.join("objects")).unwrap();
+        std::fs::create_dir_all(inner_mod.join("hooks")).unwrap();
+        std::fs::create_dir_all(&wt_dir).unwrap();
+        std::os::unix::fs::symlink(
+            &outside,
+            project.join(".git/modules/escaped-link"),
+        )
+        .unwrap();
+
+        let discovered_subs = discover_git_sub_dirs(&project.join(".git"));
+        assert_eq!(discovered_subs, vec![outer_mod, inner_mod, wt_dir]);
+
+        // Nested project `.git` entries: legitimate submodule + nested repo,
+        // while hostile `.gitmodules` entries (`../outside`, `/etc`, symlinked
+        // parent) are rejected.
+        std::fs::create_dir_all(project.join("vendor/outer/inner")).unwrap();
+        std::fs::write(
+            project.join("vendor/outer/.git"),
+            "gitdir: ../../.git/modules/vendor/outer\n",
+        )
+        .unwrap();
+        std::fs::write(
+            project.join("vendor/outer/inner/.git"),
+            "gitdir: ../../../.git/modules/vendor/outer/modules/inner\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(project.join("nested/.git")).unwrap();
+        std::os::unix::fs::symlink(&outside, project.join("link-sub")).unwrap();
+        std::fs::write(
+            project.join(".gitmodules"),
+            "[submodule \"escape\"]\n\
+             \tpath = ../outside\n\
+             [submodule \"abs\"]\n\
+             \tpath = /etc\n\
+             [submodule \"link\"]\n\
+             \tpath = link-sub\n\
+             [submodule \"ok\"]\n\
+             \tpath = \"vendor/outer\"\n",
+        )
+        .unwrap();
+
+        let nested = discover_nested_project_git_entries(&project);
+        assert_eq!(
+            nested,
+            vec![
+                project.join("nested/.git"),
+                project.join("vendor/outer/.git"),
+                project.join("vendor/outer/inner/.git"),
+            ]
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

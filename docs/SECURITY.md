@@ -411,15 +411,20 @@ closes it by mounting the project read-only, `--map .git` keeps the
 repository read-only in a normal run at the cost of committing from inside the
 sandbox, and `--protect-git-metadata` (`--no-protect-git-metadata` to override
 from a trusted layer) write-protects `.git/hooks`, `.git/config`,
-`config.worktree`, `.git/commondir`, linked-worktree `.git` pointer files, and
-`.gitmodules` while keeping `.git/objects`, `.git/refs`, and `index` writable
-for commits. On macOS, `--protect-git-metadata` uses Seatbelt path regexes that
-cover absent files, worktree `.git` files, and `.git` directory renames; on
-Linux, read-only bind mounts (initializing an absent `.git/commondir` to `./`)
-and a self-bind mountpoint pin on `.git` stop in-place edits, atomic
-replacement, and renaming `.git` in existing repositories (if a project starts
-without `.git` or `.gitmodules` on Linux, use `--lockdown` when untrusted code
-must not initialize new repository metadata).
+`config.worktree`, `.git/commondir`, `.git/modules/**`, `.git/worktrees/*`,
+linked-worktree and submodule `.git` pointer files, existing nested
+`<subdir>/.git` metadata, and `.gitmodules` while keeping `.git/objects`,
+`.git/refs`, and `index` writable for commits. On macOS,
+`--protect-git-metadata` uses Seatbelt path regexes and literal directory pins
+that cover absent files, submodules, worktree `.git` files, and `.git`
+directory renames; on Linux, read-only bind mounts (initializing absent
+`config.worktree` and `commondir`) and self-bind mountpoint pins stop in-place
+edits, atomic replacement, and renaming `.git` or existing submodules and
+nested repositories. Because Linux bind mounts apply to paths present at launch,
+a sandboxed process on Linux can still create a new nested repository inside a
+writable checkout and stage it as a gitlink (which a later host `git status`
+inspects unless run with `git status --ignore-submodules=all`; use `--map .git`
+or `--lockdown` when untrusted code must not introduce new repository metadata).
 If a session did something you did not expect, read `.git/config` and list
 `.git/hooks` with plain file tools before running git on the host —
 `git config --list` itself starts the configured pager.

@@ -1565,11 +1565,14 @@ fn push_file_write_section(
 }
 
 /// Opt-in write protection (`--protect-git-metadata`) for `.git`,
-/// `.git/commondir`, `.git/hooks`, `.git/config`, `config.worktree`, and
-/// `.gitmodules` inside the writable project (and any validated
-/// linked-worktree metadata directories when `--worktree` is active). Uses
-/// SBPL path regexes so not-yet-created files, linked-worktree `.git` pointer
-/// files, and `.git` directory renames inside the project remain covered.
+/// `.git/commondir`, `.git/hooks`, `.git/config`, `config.worktree`,
+/// `.git/modules/**`, `.git/worktrees/**`, and `.gitmodules` inside the
+/// writable project (and any validated linked-worktree metadata directories
+/// when `--worktree` is active). Uses SBPL path regexes so not-yet-created
+/// files, linked-worktree and submodule `.git` pointer files, and `.git`
+/// directory renames inside the project remain covered, plus literal write
+/// denies pinning existing submodule and worktree git directories against
+/// directory-swap renames.
 fn push_git_metadata_write_denies(
     profile: &mut String,
     config: &Config,
@@ -1585,26 +1588,95 @@ fn push_git_metadata_write_denies(
     profile
         .push_str("; Git metadata write protection (--protect-git-metadata)\n");
     profile.push_str(&format!(
-        "(deny file-write*\n  {}\n  {}\n  {}\n  {}\n  {})\n",
+        "(deny file-write*\n  {}\n  {}\n  {}\n  {}\n  {}\n  {}\n  {}\n  {}\n  {}\n  {}\n  {}\n  {}\n  {})\n",
         sbpl_regex(&format!("^{proj}/(.*/)?\\.git$")),
         sbpl_regex(&format!("^{proj}/(.*/)?\\.git/commondir$")),
         sbpl_regex(&format!("^{proj}/(.*/)?\\.git/hooks(/.*)?$")),
         sbpl_regex(&format!("^{proj}/(.*/)?\\.git/config(\\.worktree)?$")),
+        sbpl_regex(&format!("^{proj}/(.*/)?\\.git/modules$")),
+        sbpl_regex(&format!("^{proj}/(.*/)?\\.git/modules/.*/commondir$")),
+        sbpl_regex(&format!("^{proj}/(.*/)?\\.git/modules/.*/hooks(/.*)?$")),
+        sbpl_regex(&format!(
+            "^{proj}/(.*/)?\\.git/modules/.*/config(\\.worktree)?$"
+        )),
+        sbpl_regex(&format!("^{proj}/(.*/)?\\.git/worktrees$")),
+        sbpl_regex(&format!("^{proj}/(.*/)?\\.git/worktrees/.*/commondir$")),
+        sbpl_regex(&format!("^{proj}/(.*/)?\\.git/worktrees/.*/hooks(/.*)?$")),
+        sbpl_regex(&format!(
+            "^{proj}/(.*/)?\\.git/worktrees/.*/config(\\.worktree)?$"
+        )),
         sbpl_regex(&format!("^{proj}/(.*/)?\\.gitmodules$")),
     ));
+    let mut literal_pins = Vec::new();
+    let dot_git = canonical_project.join(".git");
+    if dot_git.is_dir() && !dot_git.is_symlink() {
+        for sub_dir in super::discover_git_sub_dirs(&dot_git) {
+            super::collect_ancestor_dirs_between(
+                &dot_git,
+                &sub_dir,
+                &mut literal_pins,
+            );
+        }
+    }
+    for nested_git in
+        super::discover_nested_project_git_entries(&canonical_project)
+    {
+        if let Some(parent) = nested_git.parent() {
+            super::collect_ancestor_dirs_between(
+                &canonical_project,
+                parent,
+                &mut literal_pins,
+            );
+        }
+        if nested_git.is_dir() && !nested_git.is_symlink() {
+            for sub_dir in super::discover_git_sub_dirs(&nested_git) {
+                super::collect_ancestor_dirs_between(
+                    &nested_git,
+                    &sub_dir,
+                    &mut literal_pins,
+                );
+            }
+        }
+    }
+    for pin in &literal_pins {
+        push_write_deny_literal(profile, pin);
+    }
     if let Some(worktree) =
         super::discover_git_worktree_paths(config, project_dir, false)
     {
+        let mut wt_pins = Vec::new();
         for dir in worktree.unique_paths() {
             let canonical_wt = canonicalize_or_keep(&dir);
             let wt = sbpl_regex_escape(canonical_wt.to_string_lossy().as_ref());
             let wt = wt.trim_end_matches('/');
             profile.push_str(&format!(
-                "(deny file-write*\n  {}\n  {}\n  {})\n",
+                "(deny file-write*\n  {}\n  {}\n  {}\n  {}\n  {}\n  {}\n  {}\n  {}\n  {}\n  {}\n  {})\n",
                 sbpl_regex(&format!("^{wt}/commondir$")),
                 sbpl_regex(&format!("^{wt}/hooks(/.*)?$")),
                 sbpl_regex(&format!("^{wt}/config(\\.worktree)?$")),
+                sbpl_regex(&format!("^{wt}/modules$")),
+                sbpl_regex(&format!("^{wt}/modules/.*/commondir$")),
+                sbpl_regex(&format!("^{wt}/modules/.*/hooks(/.*)?$")),
+                sbpl_regex(&format!(
+                    "^{wt}/modules/.*/config(\\.worktree)?$"
+                )),
+                sbpl_regex(&format!("^{wt}/worktrees$")),
+                sbpl_regex(&format!("^{wt}/worktrees/.*/commondir$")),
+                sbpl_regex(&format!("^{wt}/worktrees/.*/hooks(/.*)?$")),
+                sbpl_regex(&format!(
+                    "^{wt}/worktrees/.*/config(\\.worktree)?$"
+                )),
             ));
+            for sub_dir in super::discover_git_sub_dirs(&canonical_wt) {
+                super::collect_ancestor_dirs_between(
+                    &canonical_wt,
+                    &sub_dir,
+                    &mut wt_pins,
+                );
+            }
+        }
+        for pin in &wt_pins {
+            push_write_deny_literal(profile, pin);
         }
     }
     profile.push('\n');
@@ -5017,6 +5089,18 @@ mod tests {
         std::fs::create_dir_all(project.join(".git/objects")).unwrap();
         std::fs::create_dir_all(project.join(".git/hooks")).unwrap();
         std::fs::write(project.join(".git/config"), "[core]\n").unwrap();
+        std::fs::create_dir_all(project.join(".git/modules/sub/objects"))
+            .unwrap();
+        std::fs::create_dir_all(project.join(".git/modules/sub/hooks"))
+            .unwrap();
+        std::fs::write(project.join(".git/modules/sub/config"), "[core]\n")
+            .unwrap();
+        std::fs::create_dir_all(project.join("sub")).unwrap();
+        std::fs::write(
+            project.join("sub/.git"),
+            "gitdir: ../.git/modules/sub\n",
+        )
+        .unwrap();
         let _home = EnvVarGuard::set("HOME", &root);
 
         let default_profile =
@@ -5052,11 +5136,43 @@ mod tests {
             sbpl_regex(&format!(
                 "^{proj_regex}/(.*/)?\\.git/config(\\.worktree)?$"
             )),
+            sbpl_regex(&format!("^{proj_regex}/(.*/)?\\.git/modules$")),
+            sbpl_regex(&format!(
+                "^{proj_regex}/(.*/)?\\.git/modules/.*/commondir$"
+            )),
+            sbpl_regex(&format!(
+                "^{proj_regex}/(.*/)?\\.git/modules/.*/hooks(/.*)?$"
+            )),
+            sbpl_regex(&format!(
+                "^{proj_regex}/(.*/)?\\.git/modules/.*/config(\\.worktree)?$"
+            )),
+            sbpl_regex(&format!("^{proj_regex}/(.*/)?\\.git/worktrees$")),
+            sbpl_regex(&format!(
+                "^{proj_regex}/(.*/)?\\.git/worktrees/.*/commondir$"
+            )),
+            sbpl_regex(&format!(
+                "^{proj_regex}/(.*/)?\\.git/worktrees/.*/hooks(/.*)?$"
+            )),
+            sbpl_regex(&format!(
+                "^{proj_regex}/(.*/)?\\.git/worktrees/.*/config(\\.worktree)?$"
+            )),
             sbpl_regex(&format!("^{proj_regex}/(.*/)?\\.gitmodules$")),
         ] {
             assert!(
                 profile.contains(&expected),
                 "missing {expected} in:\n{profile}"
+            );
+        }
+        for pinned in
+            [canonical.join(".git/modules/sub"), canonical.join("sub")]
+        {
+            let literal = format!(
+                "(deny file-write* (literal \"{}\"))",
+                sbpl_escape(pinned.to_string_lossy().as_ref())
+            );
+            assert!(
+                profile.contains(&literal),
+                "missing literal pin {literal} in:\n{profile}"
             );
         }
 
@@ -5072,10 +5188,19 @@ mod tests {
                     "set -eu; \
                      if (printf x > .git/hooks/pre-commit) 2>/dev/null; then exit 10; fi; \
                      if (printf x >> .git/config) 2>/dev/null; then exit 11; fi; \
-                     if (printf x > .gitmodules) 2>/dev/null; then exit 12; fi; \
-                     if (printf '../evil\\n' > .git/commondir) 2>/dev/null; then exit 13; fi; \
-                     if /bin/mv .git .git.bak 2>/dev/null; then exit 14; fi; \
+                     if (printf x > .git/config.worktree) 2>/dev/null; then exit 12; fi; \
+                     if (printf x > .gitmodules) 2>/dev/null; then exit 13; fi; \
+                     if (printf '../evil\\n' > .git/commondir) 2>/dev/null; then exit 14; fi; \
+                     if /bin/mv .git .git.bak 2>/dev/null; then exit 15; fi; \
+                     if (printf x > .git/modules/sub/hooks/post-checkout) 2>/dev/null; then exit 16; fi; \
+                     if (printf x >> .git/modules/sub/config) 2>/dev/null; then exit 17; fi; \
+                     if (printf x > .git/modules/sub/config.worktree) 2>/dev/null; then exit 18; fi; \
+                     if (printf 'gitdir: evil\\n' > sub/.git) 2>/dev/null; then exit 19; fi; \
+                     if /bin/mv sub sub.bak 2>/dev/null; then exit 20; fi; \
+                     if /bin/mv .git/modules/sub .git/modules/sub.bak 2>/dev/null; then exit 21; fi; \
                      printf blob > .git/objects/probe; \
+                     printf subblob > .git/modules/sub/objects/probe; \
+                     printf subfile > sub/tracked.txt; \
                      printf idx > .git/index.lock; \
                      /bin/mv .git/index.lock .git/index; \
                      /bin/cat .git/config >/dev/null",
@@ -5090,17 +5215,51 @@ mod tests {
                 String::from_utf8_lossy(&output.stderr)
             );
             assert!(!canonical.join(".git/hooks/pre-commit").exists());
+            assert!(!canonical.join(".git/config.worktree").exists());
             assert!(!canonical.join(".git/commondir").exists());
             assert!(!canonical.join(".gitmodules").exists());
             assert!(!canonical.join(".git.bak").exists());
+            assert!(
+                !canonical
+                    .join(".git/modules/sub/hooks/post-checkout")
+                    .exists()
+            );
+            assert!(
+                !canonical.join(".git/modules/sub/config.worktree").exists()
+            );
+            assert!(!canonical.join("sub.bak").exists());
+            assert!(!canonical.join(".git/modules/sub.bak").exists());
             assert_eq!(
                 std::fs::read_to_string(canonical.join(".git/config")).unwrap(),
                 "[core]\n"
             );
             assert_eq!(
+                std::fs::read_to_string(
+                    canonical.join(".git/modules/sub/config")
+                )
+                .unwrap(),
+                "[core]\n"
+            );
+            assert_eq!(
+                std::fs::read_to_string(canonical.join("sub/.git")).unwrap(),
+                "gitdir: ../.git/modules/sub\n"
+            );
+            assert_eq!(
                 std::fs::read_to_string(canonical.join(".git/objects/probe"))
                     .unwrap(),
                 "blob"
+            );
+            assert_eq!(
+                std::fs::read_to_string(
+                    canonical.join(".git/modules/sub/objects/probe")
+                )
+                .unwrap(),
+                "subblob"
+            );
+            assert_eq!(
+                std::fs::read_to_string(canonical.join("sub/tracked.txt"))
+                    .unwrap(),
+                "subfile"
             );
             assert_eq!(
                 std::fs::read_to_string(canonical.join(".git/index")).unwrap(),

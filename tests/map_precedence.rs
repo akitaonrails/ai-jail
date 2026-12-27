@@ -298,6 +298,126 @@ fn protect_git_metadata_blocks_hook_config_and_gitmodules_writes_while_allowing_
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[test]
+fn protect_git_metadata_blocks_absent_config_worktree_submodules_and_nested_repos()
+ {
+    require_bwrap!();
+    let root = std::env::temp_dir().join(format!(
+        "ai-jail-protect-git-submodules-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let home = root.join("home");
+    let xdg = root.join("xdg");
+    let project = root.join("project");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&xdg).unwrap();
+    std::fs::create_dir_all(project.join(".git/objects")).unwrap();
+    std::fs::create_dir_all(project.join(".git/hooks")).unwrap();
+    std::fs::write(project.join(".git/config"), "[core]\n").unwrap();
+    // Deliberately omit `.git/config.worktree` to verify absent protection.
+
+    // Submodule layout under `.git/modules/sub` + `sub/.git` pointer file.
+    std::fs::create_dir_all(project.join(".git/modules/sub/objects")).unwrap();
+    std::fs::create_dir_all(project.join(".git/modules/sub/hooks")).unwrap();
+    std::fs::write(project.join(".git/modules/sub/config"), "[core]\n")
+        .unwrap();
+    std::fs::create_dir_all(project.join("sub")).unwrap();
+    std::fs::write(project.join("sub/.git"), "gitdir: ../.git/modules/sub\n")
+        .unwrap();
+    std::fs::write(
+        project.join(".gitmodules"),
+        "[submodule \"sub\"]\n\tpath = sub\n\turl = ../sub\n",
+    )
+    .unwrap();
+
+    // Existing nested repository under `nested/.git`.
+    std::fs::create_dir_all(project.join("nested/.git/objects")).unwrap();
+    std::fs::create_dir_all(project.join("nested/.git/hooks")).unwrap();
+    std::fs::write(project.join("nested/.git/config"), "[core]\n").unwrap();
+
+    let run = |script: &str| {
+        let _lock = SANDBOX_RUN_LOCK.lock().unwrap();
+        Command::new(ai_jail())
+            .args([
+                "--clean",
+                "--no-mise",
+                "--no-toolchains",
+                "--no-agent-state",
+                "--no-network",
+                "--no-save-config",
+                "--no-status-bar",
+                "--exec",
+                "--protect-git-metadata",
+                "/bin/sh",
+                "-c",
+                script,
+            ])
+            .current_dir(&project)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &xdg)
+            .output()
+            .expect("failed to run ai-jail")
+    };
+
+    for attempt in [
+        "printf '[core]\\n\\tfsmonitor = false\\n' > .git/config.worktree",
+        "printf x > .git/modules/sub/hooks/post-checkout",
+        "printf x >> .git/modules/sub/config",
+        "printf x > .git/modules/sub/config.worktree",
+        "printf '../evil\\n' > .git/modules/sub/commondir",
+        "mv .git/modules/sub .git/modules/sub.bak",
+        "mv .git/modules .git/modules.bak",
+        "printf 'gitdir: ../evil\\n' > sub/.git",
+        "rm sub/.git",
+        "mv sub sub.bak",
+        "printf x > nested/.git/hooks/post-commit",
+        "printf x >> nested/.git/config",
+        "printf x > nested/.git/config.worktree",
+        "printf '../evil\\n' > nested/.git/commondir",
+        "mv nested/.git nested/.git.bak",
+        "mv nested nested.bak",
+    ] {
+        let out = run(attempt);
+        assert!(
+            !out.status.success(),
+            "{attempt:?} must fail under --protect-git-metadata; stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Legitimate working-tree and object writes inside both the submodule and
+    // nested repository still succeed.
+    let ok = run("set -eu; \
+         printf subfile > sub/tracked.txt; \
+         printf subblob > .git/modules/sub/objects/probe; \
+         printf nestedfile > nested/tracked.txt; \
+         printf nestedblob > nested/.git/objects/probe");
+    assert!(
+        ok.status.success(),
+        "legitimate submodule/nested writes must succeed; stderr={}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.join(".git/config.worktree")).unwrap(),
+        ""
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.join("sub/.git")).unwrap(),
+        "gitdir: ../.git/modules/sub\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.join("sub/tracked.txt")).unwrap(),
+        "subfile"
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.join("nested/tracked.txt")).unwrap(),
+        "nestedfile"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 fn super_shell_quote(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
 }

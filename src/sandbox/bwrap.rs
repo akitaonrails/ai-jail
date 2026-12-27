@@ -2711,12 +2711,12 @@ fn discover_deny_mounts(
     )
 }
 
-/// Self-bind `<project>/.git` when `--protect-git-metadata` is enabled on a
-/// repository with a `.git` directory. Making `.git` a mountpoint causes
-/// `rename(".git", ...)` and `rmdir(".git")` inside the writable project root
-/// to fail with `EBUSY` while leaving `.git/objects`, `.git/refs`, and
-/// `.git/index` writable. Emitted before `extra_inside` so `--map .git` still
-/// overlays read-only on top.
+/// Self-bind `<project>/.git` and any discovered submodule, sibling worktree,
+/// or nested repository directories when `--protect-git-metadata` is enabled.
+/// Making each directory a mountpoint causes `rename(...)` and `rmdir(...)`
+/// inside the writable tree to fail with `EBUSY` while leaving working files,
+/// `.git/objects`, `.git/refs`, and `.git/index` writable. Emitted before
+/// `extra_inside` so `--map .git` still overlays read-only on top.
 fn discover_git_dir_pin_mounts(
     config: &Config,
     project_dir: &Path,
@@ -2726,27 +2726,82 @@ fn discover_git_dir_pin_mounts(
     if lockdown || browser_mode || !config.protect_git_metadata_enabled() {
         return Vec::new();
     }
-    let dot_git = project_dir.join(".git");
-    match std::fs::symlink_metadata(&dot_git) {
-        Ok(meta)
-            if meta.file_type().is_dir() && !meta.file_type().is_symlink() =>
-        {
-            vec![Mount::Bind {
-                src: dot_git.clone(),
-                dest: dot_git,
-            }]
+    let mut pin_dirs = Vec::new();
+    let push_pin = |pin_dirs: &mut Vec<PathBuf>, dir: PathBuf| {
+        if !pin_dirs.contains(&dir) {
+            pin_dirs.push(dir);
         }
-        _ => Vec::new(),
+    };
+
+    let dot_git = project_dir.join(".git");
+    if let Ok(meta) = std::fs::symlink_metadata(&dot_git)
+        && meta.file_type().is_dir()
+        && !meta.file_type().is_symlink()
+    {
+        push_pin(&mut pin_dirs, dot_git.clone());
+        for sub_dir in super::discover_git_sub_dirs(&dot_git) {
+            super::collect_ancestor_dirs_between(
+                &dot_git,
+                &sub_dir,
+                &mut pin_dirs,
+            );
+        }
     }
+
+    for nested_git in super::discover_nested_project_git_entries(project_dir) {
+        if let Some(parent) = nested_git.parent() {
+            super::collect_ancestor_dirs_between(
+                project_dir,
+                parent,
+                &mut pin_dirs,
+            );
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&nested_git)
+            && meta.file_type().is_dir()
+            && !meta.file_type().is_symlink()
+        {
+            push_pin(&mut pin_dirs, nested_git.clone());
+            for sub_dir in super::discover_git_sub_dirs(&nested_git) {
+                super::collect_ancestor_dirs_between(
+                    &nested_git,
+                    &sub_dir,
+                    &mut pin_dirs,
+                );
+            }
+        }
+    }
+
+    if let Some(worktree) =
+        super::discover_git_worktree_paths(config, project_dir, false)
+    {
+        for dir in worktree.unique_paths() {
+            for sub_dir in super::discover_git_sub_dirs(&dir) {
+                super::collect_ancestor_dirs_between(
+                    &dir,
+                    &sub_dir,
+                    &mut pin_dirs,
+                );
+            }
+        }
+    }
+
+    pin_dirs
+        .into_iter()
+        .map(|dir| Mount::Bind {
+            src: dir.clone(),
+            dest: dir,
+        })
+        .collect()
 }
 
 /// Opt-in write protection (`--protect-git-metadata`) for `.git/hooks`,
 /// `.git/config`, `config.worktree`, `.git/commondir`, linked-worktree `.git`
-/// pointer files, and `.gitmodules` inside the writable project (plus linked
-/// worktree metadata directories when `--worktree` is active). Applied after
-/// the project and worktree binds so the read-only submounts win, and before
-/// `--mask` / `--deny-path` so confidentiality overrides still take
-/// precedence.
+/// pointer files, `.git/modules/**`, `.git/worktrees/*`, existing nested
+/// `<subdir>/.git` entries, and `.gitmodules` inside the writable project
+/// (plus linked worktree metadata directories when `--worktree` is active).
+/// Applied after the project and worktree binds so the read-only submounts
+/// win, and before `--mask` / `--deny-path` so confidentiality overrides still
+/// take precedence.
 fn discover_git_metadata_mounts(
     config: &Config,
     project_dir: &Path,
@@ -2760,17 +2815,31 @@ fn discover_git_metadata_mounts(
         return Vec::new();
     }
     let mut mounts = Vec::new();
+    let mut protected_git_dirs: Vec<PathBuf> = Vec::new();
+    let mut protect_once = |git_dir: &Path, mounts: &mut Vec<Mount>| {
+        let key = std::fs::canonicalize(git_dir)
+            .unwrap_or_else(|_| git_dir.to_path_buf());
+        if protected_git_dirs.contains(&key) {
+            return;
+        }
+        protected_git_dirs.push(key);
+        protect_git_dir_mounts(
+            git_dir,
+            empty_path,
+            create_dirs,
+            verbose,
+            mounts,
+        );
+    };
+
     let dot_git = project_dir.join(".git");
     if let Ok(meta) = std::fs::symlink_metadata(&dot_git) {
         if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
             warn_redirected_common_dir(&dot_git);
-            protect_git_dir_mounts(
-                &dot_git,
-                empty_path,
-                create_dirs,
-                verbose,
-                &mut mounts,
-            );
+            protect_once(&dot_git, &mut mounts);
+            for sub_dir in super::discover_git_sub_dirs(&dot_git) {
+                protect_once(&sub_dir, &mut mounts);
+            }
         } else if meta.file_type().is_file() && !meta.file_type().is_symlink() {
             if verbose {
                 output::verbose(&format!(
@@ -2789,45 +2858,94 @@ fn discover_git_metadata_mounts(
             });
         }
     }
-    let gitmodules = project_dir.join(".gitmodules");
-    if let Ok(meta) = std::fs::symlink_metadata(&gitmodules) {
-        if verbose {
-            output::verbose(&format!(
-                "Protect git metadata: {} (ro)",
-                gitmodules.display()
-            ));
-        }
+    protect_gitmodules_mount(
+        &project_dir.join(".gitmodules"),
+        empty_path,
+        verbose,
+        &mut mounts,
+    );
+
+    for nested_git in super::discover_nested_project_git_entries(project_dir) {
+        let Ok(meta) = std::fs::symlink_metadata(&nested_git) else {
+            continue;
+        };
         if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
-            mounts.push(Mount::RoBind {
-                src: gitmodules.clone(),
-                dest: gitmodules,
-            });
+            warn_redirected_common_dir(&nested_git);
+            protect_once(&nested_git, &mut mounts);
+            for sub_dir in super::discover_git_sub_dirs(&nested_git) {
+                protect_once(&sub_dir, &mut mounts);
+            }
         } else if meta.file_type().is_file() && !meta.file_type().is_symlink() {
+            if verbose {
+                output::verbose(&format!(
+                    "Protect git metadata: {} (ro nested gitfile)",
+                    nested_git.display()
+                ));
+            }
             mounts.push(Mount::FileRoBind {
-                src: gitmodules.clone(),
-                dest: gitmodules,
+                src: nested_git.clone(),
+                dest: nested_git.clone(),
             });
         } else {
             mounts.push(Mount::FileRoBind {
                 src: empty_path.to_path_buf(),
-                dest: gitmodules,
+                dest: nested_git.clone(),
             });
         }
-    }
-    if let Some(worktree) =
-        super::discover_git_worktree_paths(config, project_dir, false)
-    {
-        for dir in worktree.unique_paths() {
-            protect_git_dir_mounts(
-                &dir,
+        if let Some(parent) = nested_git.parent() {
+            protect_gitmodules_mount(
+                &parent.join(".gitmodules"),
                 empty_path,
-                create_dirs,
                 verbose,
                 &mut mounts,
             );
         }
     }
+
+    if let Some(worktree) =
+        super::discover_git_worktree_paths(config, project_dir, false)
+    {
+        for dir in worktree.unique_paths() {
+            protect_once(&dir, &mut mounts);
+            for sub_dir in super::discover_git_sub_dirs(&dir) {
+                protect_once(&sub_dir, &mut mounts);
+            }
+        }
+    }
     mounts
+}
+
+fn protect_gitmodules_mount(
+    gitmodules: &Path,
+    empty_path: &Path,
+    verbose: bool,
+    mounts: &mut Vec<Mount>,
+) {
+    let Ok(meta) = std::fs::symlink_metadata(gitmodules) else {
+        return;
+    };
+    if verbose {
+        output::verbose(&format!(
+            "Protect git metadata: {} (ro)",
+            gitmodules.display()
+        ));
+    }
+    if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+        mounts.push(Mount::RoBind {
+            src: gitmodules.to_path_buf(),
+            dest: gitmodules.to_path_buf(),
+        });
+    } else if meta.file_type().is_file() && !meta.file_type().is_symlink() {
+        mounts.push(Mount::FileRoBind {
+            src: gitmodules.to_path_buf(),
+            dest: gitmodules.to_path_buf(),
+        });
+    } else {
+        mounts.push(Mount::FileRoBind {
+            src: empty_path.to_path_buf(),
+            dest: gitmodules.to_path_buf(),
+        });
+    }
 }
 
 fn warn_redirected_common_dir(git_dir: &Path) {
@@ -3026,23 +3144,53 @@ fn protect_git_dir_mounts(
     }
 
     let worktree_cfg = git_dir.join("config.worktree");
-    if let Ok(meta) = std::fs::symlink_metadata(&worktree_cfg) {
-        if meta.file_type().is_file() && !meta.file_type().is_symlink() {
+    match std::fs::symlink_metadata(&worktree_cfg) {
+        Ok(meta)
+            if meta.file_type().is_file() && !meta.file_type().is_symlink() =>
+        {
+            if verbose {
+                output::verbose(&format!(
+                    "Protect git metadata: {} (ro file)",
+                    worktree_cfg.display()
+                ));
+            }
             mounts.push(Mount::FileRoBind {
                 src: worktree_cfg.clone(),
                 dest: worktree_cfg,
             });
-        } else if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+        }
+        Ok(meta)
+            if meta.file_type().is_dir() && !meta.file_type().is_symlink() =>
+        {
             mounts.push(Mount::RoBind {
                 src: worktree_cfg.clone(),
                 dest: worktree_cfg,
             });
-        } else {
+        }
+        Ok(_) => {
             mounts.push(Mount::FileRoBind {
                 src: empty_path.to_path_buf(),
                 dest: worktree_cfg,
             });
         }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let ready = if create_dirs {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&worktree_cfg)
+                    .is_ok()
+            } else {
+                true
+            };
+            if ready {
+                mounts.push(Mount::FileRoBind {
+                    src: empty_path.to_path_buf(),
+                    dest: worktree_cfg,
+                });
+            }
+        }
+        Err(_) => {}
     }
 }
 
@@ -6883,12 +7031,111 @@ mod tests {
         assert!(!bare_project.join(".gitmodules").exists());
         assert!(bare_project.join(".git/hooks").is_dir());
         assert!(bare_project.join(".git/config").is_file());
+        assert!(bare_project.join(".git/config.worktree").is_file());
         assert_eq!(
             std::fs::read_to_string(bare_project.join(".git/commondir"))
                 .unwrap(),
             "./\n"
         );
-        assert_eq!(created.len(), 3);
+        assert_eq!(created.len(), 4);
+
+        // Submodule gitdirs under `.git/modules/**`, sibling `.git/worktrees/*`,
+        // submodule `.git` pointer files, and existing nested repos are all
+        // pinned and write-protected.
+        let sub_project = root.join("sub-project");
+        std::fs::create_dir_all(
+            sub_project.join(".git/modules/vendor/sub/hooks"),
+        )
+        .unwrap();
+        std::fs::write(
+            sub_project.join(".git/modules/vendor/sub/config"),
+            "[core]\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(sub_project.join(".git/worktrees/other"))
+            .unwrap();
+        std::fs::write(
+            sub_project.join(".git/worktrees/other/commondir"),
+            "../..\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(sub_project.join("vendor/sub")).unwrap();
+        std::fs::write(
+            sub_project.join("vendor/sub/.git"),
+            "gitdir: ../../.git/modules/vendor/sub\n",
+        )
+        .unwrap();
+        std::fs::write(
+            sub_project.join(".gitmodules"),
+            "[submodule \"vendor/sub\"]\n\tpath = vendor/sub\n\turl = ../sub\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(sub_project.join("nested/.git/hooks")).unwrap();
+        std::fs::write(sub_project.join("nested/.git/config"), "[core]\n")
+            .unwrap();
+
+        let sub_pins =
+            discover_git_dir_pin_mounts(&enabled, &sub_project, false, false);
+        for expected_pin in [
+            sub_project.join(".git"),
+            sub_project.join(".git/modules"),
+            sub_project.join(".git/modules/vendor"),
+            sub_project.join(".git/modules/vendor/sub"),
+            sub_project.join(".git/worktrees"),
+            sub_project.join(".git/worktrees/other"),
+            sub_project.join("vendor"),
+            sub_project.join("vendor/sub"),
+            sub_project.join("nested"),
+            sub_project.join("nested/.git"),
+        ] {
+            assert!(
+                sub_pins.iter().any(|m| matches!(
+                    m,
+                    Mount::Bind { src, dest }
+                        if src == &expected_pin && dest == &expected_pin
+                )),
+                "missing pin for {}",
+                expected_pin.display()
+            );
+        }
+
+        let sub_mounts = discover_git_metadata_mounts(
+            &enabled,
+            &sub_project,
+            &empty,
+            true,
+            false,
+            false,
+            false,
+        );
+        for expected_ro in [
+            sub_project.join(".git/modules/vendor/sub/hooks"),
+            sub_project.join(".git/modules/vendor/sub/config"),
+            sub_project.join(".git/modules/vendor/sub/config.worktree"),
+            sub_project.join(".git/modules/vendor/sub/commondir"),
+            sub_project.join(".git/worktrees/other/hooks"),
+            sub_project.join(".git/worktrees/other/config"),
+            sub_project.join(".git/worktrees/other/config.worktree"),
+            sub_project.join(".git/worktrees/other/commondir"),
+            sub_project.join("vendor/sub/.git"),
+            sub_project.join("nested/.git/hooks"),
+            sub_project.join("nested/.git/config"),
+            sub_project.join("nested/.git/config.worktree"),
+            sub_project.join("nested/.git/commondir"),
+        ] {
+            assert!(
+                sub_mounts.iter().any(|m| m.dest() == expected_ro),
+                "missing ro metadata mount for {}",
+                expected_ro.display()
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(
+                sub_project.join(".git/worktrees/other/commondir")
+            )
+            .unwrap(),
+            "../..\n"
+        );
 
         // Linked-worktree checkout: regular `.git` pointer file is bound
         // read-only even when `--worktree` is not enabled.
