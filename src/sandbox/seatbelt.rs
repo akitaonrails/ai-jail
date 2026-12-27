@@ -141,7 +141,7 @@ pub fn build(
     } else {
         None
     };
-    let (profile, ssh_agent) =
+    let (profile, sockets) =
         build_profile(config, project_dir, verbose, sandbox_tty, proxy_port)?;
     let launch = super::build_launch_command(config);
 
@@ -153,8 +153,17 @@ pub fn build(
     cmd.current_dir(project_dir);
 
     apply_child_env(&mut cmd, config, proxy_port, codex_ps_shim.as_deref());
-    if let Some(socket) = ssh_agent {
+    if let Some(socket) = sockets.ssh_agent {
         cmd.env("SSH_AUTH_SOCK", socket);
+    }
+    // Match the Linux backend: point both Docker-compatible and native
+    // Podman clients at the exact socket admitted by the Seatbelt profile.
+    // This is especially important for rootless Podman and Colima, whose
+    // sockets are not at the Docker default path.
+    if let Some(socket) = sockets.docker {
+        let endpoint = format!("unix://{}", socket.display());
+        cmd.env("DOCKER_HOST", &endpoint);
+        cmd.env("CONTAINER_HOST", endpoint);
     }
 
     // The profile only grants RW inside the dedicated session scratch
@@ -291,19 +300,6 @@ fn apply_child_env(
 
     cmd.envs(super::devin_child_env(config));
 
-    // Match the Linux backend: when container-engine access is explicitly
-    // enabled, point both Docker-compatible and native Podman clients at the
-    // exact socket admitted by the Seatbelt profile. This is especially
-    // important for rootless Podman and Colima, whose sockets are not at the
-    // Docker default path.
-    if docker_active(config, config.lockdown_enabled())
-        && let Some(socket) = macos_docker_socket()
-    {
-        let endpoint = format!("unix://{}", socket.display());
-        cmd.env("DOCKER_HOST", &endpoint);
-        cmd.env("CONTAINER_HOST", endpoint);
-    }
-
     // Filtered egress: force the proxy env onto the child, pointing at
     // the outer proxy's loopback TCP port. Emitted after the env_pass
     // application above: Command::env replaces earlier values, so a
@@ -349,8 +345,8 @@ fn build_profile(
     verbose: bool,
     sandbox_tty: Option<&Path>,
     proxy_port: Option<u16>,
-) -> Result<(String, Option<PathBuf>), String> {
-    let (profile, ssh_agent) =
+) -> Result<(String, HostSockets), String> {
+    let (profile, sockets) =
         generate_launch_profile(config, project_dir, sandbox_tty, proxy_port)?;
 
     if verbose {
@@ -360,7 +356,7 @@ fn build_profile(
         }
     }
 
-    Ok((profile, ssh_agent))
+    Ok((profile, sockets))
 }
 
 fn canonicalize_or_keep(p: &Path) -> PathBuf {
@@ -447,12 +443,19 @@ fn generate_sbpl_profile_for_tty(
         .map(|(profile, _)| profile)
 }
 
+/// Host sockets the profile admits. The child is pointed at these resolved
+/// paths, so it never has to follow a link the profile does not grant.
+struct HostSockets {
+    ssh_agent: Option<PathBuf>,
+    docker: Option<PathBuf>,
+}
+
 fn generate_launch_profile(
     config: &Config,
     project_dir: &Path,
     sandbox_tty: Option<&Path>,
     proxy_port: Option<u16>,
-) -> Result<(String, Option<PathBuf>), String> {
+) -> Result<(String, HostSockets), String> {
     #[cfg(not(test))]
     crate::config_store::validate_project_dir(&canonicalize_or_keep(
         project_dir,
@@ -511,7 +514,26 @@ fn generate_launch_profile(
     );
     let ssh_agent = if ssh_active(config) {
         std::env::var_os("SSH_AUTH_SOCK").and_then(|path| {
-            resolve_ssh_agent(Path::new(&path), &user_deny_paths)
+            resolve_host_socket(Path::new(&path), &user_deny_paths)
+        })
+    } else {
+        None
+    };
+    // Shared with Linux: honours $DOCKER_HOST before the well-known paths.
+    // Docker Desktop, Colima, and `podman machine` place their socket under
+    // $HOME, and OrbStack links /var/run/docker.sock to one there.
+    let docker_socket = if docker_active(config, lockdown) {
+        super::docker_socket().and_then(|path| {
+            let socket = resolve_host_socket(&path, &user_deny_paths);
+            if socket.is_none() {
+                output::warn(&format!(
+                    "Docker socket {} is not shared: a --deny-path, --mask \
+                     or --hide-dotdir covers it, or its resolved path is too \
+                     long for a Unix socket",
+                    path.display()
+                ));
+            }
+            socket
         })
     } else {
         None
@@ -603,7 +625,7 @@ fn generate_launch_profile(
         &write_deny_paths,
         is_claude,
     );
-    push_docker_section(&mut profile, docker_active(config, lockdown));
+    push_docker_section(&mut profile, docker_socket.as_deref());
     // These must follow all write grants, including the optional Docker socket
     // rule emitted above, because SBPL uses last-match-wins semantics.
     push_git_metadata_write_denies(&mut profile, config, project_dir, lockdown);
@@ -612,13 +634,20 @@ fn generate_launch_profile(
         &devin_installation_paths,
     );
 
-    Ok((profile, ssh_agent))
+    Ok((
+        profile,
+        HostSockets {
+            ssh_agent,
+            docker: docker_socket,
+        },
+    ))
 }
 
-/// Resolve the ambient socket before exposing it. Walk each link and its
-/// ancestors so an explicit restriction still applies when a link leads
-/// outside the restricted directory. The child uses the resolved path.
-fn resolve_ssh_agent(path: &Path, denied: &[PathBuf]) -> Option<PathBuf> {
+/// Resolve an ambient socket (the SSH agent or the Docker daemon) before
+/// exposing it. Walk each link and its ancestors so an explicit restriction
+/// still applies when a link leads outside the restricted directory. The
+/// child uses the resolved path.
+fn resolve_host_socket(path: &Path, denied: &[PathBuf]) -> Option<PathBuf> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     use std::path::Component;
 
@@ -1517,16 +1546,20 @@ fn docker_active(config: &Config, lockdown: bool) -> bool {
     config.docker_enabled() && config.browser_profile().is_none() && !lockdown
 }
 
-fn push_docker_section(profile: &mut String, active: bool) {
-    if !active {
-        return;
-    }
-    let Some(sock) = macos_docker_socket() else {
+/// `--docker`. Seatbelt checks a Unix-socket connect as `network-outbound`
+/// against the resolved path. Name that one socket, so the daemon stays
+/// reachable when the network is filtered or off.
+fn push_docker_section(profile: &mut String, socket: Option<&Path>) {
+    let Some(socket) = socket else {
         return;
     };
-    let escaped = sbpl_path(&sock);
+    let escaped = sbpl_path(socket);
     profile.push_str("; Docker socket\n");
     profile.push_str(&format!("(allow file-write* (literal \"{escaped}\"))\n"));
+    profile.push_str("(allow system-socket (socket-domain AF_UNIX))\n");
+    profile.push_str(&format!(
+        "(allow network-outbound (remote unix-socket (path-literal \"{escaped}\")))\n"
+    ));
     profile.push('\n');
 }
 
@@ -1854,13 +1887,6 @@ fn macos_atomic_write_paths(config: &Config) -> Vec<PathBuf> {
         })
         .map(|state| state.path)
         .collect()
-}
-
-fn macos_docker_socket() -> Option<PathBuf> {
-    // Shared with Linux: honours $DOCKER_HOST before the well-known
-    // paths. Docker Desktop, Colima, and `podman machine` all place
-    // their socket under $HOME rather than /var/run/docker.sock.
-    super::docker_socket()
 }
 
 fn macos_read_paths(config: &Config, project_dir: &Path) -> Vec<PathBuf> {
@@ -3474,12 +3500,13 @@ mod tests {
     #[test]
     fn build_child_env_points_container_clients_at_admitted_socket() {
         let _env = ENV_LOCK.lock().unwrap();
-        let root = std::env::temp_dir().join(format!(
-            "ai-jail-seatbelt-container-env-{}",
-            std::process::id()
-        ));
+        // Short: the child gets the resolved path, which must still fit
+        // Darwin's 104-byte Unix socket limit.
+        let root = std::env::temp_dir()
+            .join(format!("aj-cenv-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
         let socket = root.join("podman.sock");
         let _listener =
             std::os::unix::net::UnixListener::bind(&socket).unwrap();
@@ -3711,7 +3738,7 @@ mod tests {
     #[test]
     fn ssh_agent_socket_reached_through_symlinks() {
         // Agents such as 1Password are often reached through a symlinked
-        // SSH_AUTH_SOCK. `resolve_ssh_agent` resolves the symlink chain and
+        // SSH_AUTH_SOCK. `resolve_host_socket` resolves the symlink chain and
         // forwards the canonical socket path to both Seatbelt and the child.
         let _env = ENV_LOCK.lock().unwrap();
         let (root, project, socket, _listener) = ssh_agent_fixture("ssh-ln");
@@ -3754,6 +3781,160 @@ mod tests {
             assert!(
                 !connects_under_profile(&denied_profile, &socket),
                 "a deny-path on the links must keep the agent closed"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn docker_reaches_its_socket_with_the_network_off() {
+        // The default posture here is offline, so only the socket rule can
+        // let the connect through. OrbStack links /var/run/docker.sock to
+        // its socket; the profile and the child both use the resolved path.
+        let _env = ENV_LOCK.lock().unwrap();
+        let (root, project, socket, _listener) = ssh_agent_fixture("dock");
+        // A dot dir under HOME, so --hide-dotdir can name it.
+        let links = root.join(".l");
+        std::fs::create_dir(&links).unwrap();
+        let link = links.join("docker.sock");
+        std::os::unix::fs::symlink(&socket, &link).unwrap();
+        let _home = EnvVarGuard::set("HOME", &root);
+        let _docker_host = EnvVarGuard::set(
+            "DOCKER_HOST",
+            format!("unix://{}", link.display()),
+        );
+        let _container_host = EnvVarGuard::remove("CONTAINER_HOST");
+        let docker = Config {
+            command: vec!["bash".into()],
+            no_mise: Some(true),
+            no_docker: Some(false),
+            ..Config::default()
+        };
+        let rule = ssh_agent_rule(&socket);
+        let child_env = |config: &Config, key: &str| {
+            build(config, &project, false, None, None)
+                .unwrap()
+                .get_envs()
+                .find(|(name, _)| *name == key)
+                .and_then(|(_, value)| value.map(OsStr::to_os_string))
+        };
+
+        let profile = generate_sbpl_profile(&docker, &project);
+        assert!(profile.contains(&rule), "missing {rule}:\n{profile}");
+        let endpoint = format!("unix://{}", socket.display());
+        for key in ["DOCKER_HOST", "CONTAINER_HOST"] {
+            assert_eq!(
+                child_env(&docker, key).as_deref(),
+                Some(OsStr::new(&endpoint)),
+                "{key}"
+            );
+        }
+
+        let closed = [
+            (
+                "no --docker",
+                Config {
+                    no_docker: Some(true),
+                    ..docker.clone()
+                },
+            ),
+            (
+                "lockdown",
+                Config {
+                    lockdown: Some(true),
+                    ..docker.clone()
+                },
+            ),
+            (
+                "browser",
+                Config {
+                    browser_profile: Some("soft".into()),
+                    ..docker.clone()
+                },
+            ),
+            // As for the SSH agent, a restriction on the links wins.
+            (
+                "deny-path",
+                Config {
+                    deny_paths: vec![links.clone()],
+                    ..docker.clone()
+                },
+            ),
+            (
+                "mask",
+                Config {
+                    mask: vec![link.clone()],
+                    ..docker.clone()
+                },
+            ),
+            (
+                "hide-dotdir",
+                Config {
+                    hide_dotdirs: vec![".l".into()],
+                    ..docker.clone()
+                },
+            ),
+        ];
+        for (label, config) in &closed {
+            let other = generate_sbpl_profile(config, &project);
+            assert!(!other.contains(&rule), "{label}");
+            assert_eq!(child_env(config, "DOCKER_HOST"), None, "{label}");
+        }
+
+        if can_run_live_connect_check() {
+            assert!(
+                connects_under_profile(&profile, &socket),
+                "--docker must reach the daemon socket with the network off"
+            );
+            for (label, config) in &closed {
+                assert!(
+                    !connects_under_profile(
+                        &generate_sbpl_profile(config, &project),
+                        &socket
+                    ),
+                    "{label}: the daemon socket must stay closed"
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn docker_desktop_socket_stays_reachable_in_the_hidden_docker_dir() {
+        // Docker Desktop's socket is ~/.docker/run/docker.sock, and the
+        // profile hides ~/.docker. That hide covers reads, not the connect.
+        let _env = ENV_LOCK.lock().unwrap();
+        let (root, project, _agent, _agent_listener) = ssh_agent_fixture("dd");
+        let run = root.join(".docker/run");
+        std::fs::create_dir_all(&run).unwrap();
+        let socket = run.join("docker.sock");
+        let _listener =
+            std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let _home = EnvVarGuard::set("HOME", &root);
+        let _docker_host = EnvVarGuard::remove("DOCKER_HOST");
+        let _container_host = EnvVarGuard::remove("CONTAINER_HOST");
+        let _runtime = EnvVarGuard::remove("XDG_RUNTIME_DIR");
+        let config = Config {
+            command: vec!["bash".into()],
+            no_mise: Some(true),
+            no_docker: Some(false),
+            ..Config::default()
+        };
+
+        let profile = generate_sbpl_profile(&config, &project);
+        let hide = format!(
+            "(deny file-read* (subpath \"{}\"))",
+            root.join(".docker").display()
+        );
+        assert!(profile.contains(&hide), "missing {hide}:\n{profile}");
+        let rule = ssh_agent_rule(&socket);
+        assert!(profile.contains(&rule), "missing {rule}:\n{profile}");
+        if can_run_live_connect_check() {
+            assert!(
+                connects_under_profile(&profile, &socket),
+                "--docker must reach Docker Desktop's socket"
             );
         }
 
