@@ -2192,6 +2192,9 @@ fn run(
         if let Err(error) = &limits_check {
             output::warn(&format!("{error}; a launch would be refused"));
         }
+        if let Ok(Some(note)) = sandbox::check() {
+            output::warn(&note);
+        }
         return Ok(0);
     }
     // A limit no launch can honour is refused before anything is written.
@@ -2277,8 +2280,13 @@ fn run(
     }
     let config = launch_runner.config();
     // Check sandbox tool is available
-    sandbox::check()?;
+    let backend_note = sandbox::check()?;
     sandbox::check_not_nested(cli.dry_run)?;
+    if cli.verbose
+        && let Some(note) = backend_note
+    {
+        output::warn(&note);
+    }
 
     // Platform-specific info messages (e.g. no-op flags on macOS)
     sandbox::platform_notes(config);

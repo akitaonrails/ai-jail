@@ -2,7 +2,9 @@ use crate::config::{Config, MapSpec};
 use crate::output;
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{
+    FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt,
+};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -339,7 +341,7 @@ impl MountSet {
             "--unshare-uts".into(),
             "--unshare-ipc".into(),
             "--hostname".into(),
-            "ai-sandbox".into(),
+            JAIL_HOSTNAME.into(),
         ];
 
         if lockdown || should_use_new_session() {
@@ -535,6 +537,8 @@ fn login_name_env(env_pass: &[String]) -> Vec<(&'static str, String)> {
 
 struct MountSources<'a> {
     hosts_mount: (&'a Path, &'a Path),
+    /// The sandbox's `/etc/hostname` and the host path it covers.
+    hostname_mount: Option<(&'a Path, &'a Path)>,
     resolv_mount: Option<(&'a Path, &'a Path)>,
     resolv_intermediate_mount: Option<(&'a Path, &'a Path)>,
     empty_path: &'a Path,
@@ -550,6 +554,7 @@ impl<'a> MountSources<'a> {
     fn from_guard(guard: &'a SandboxGuard) -> Self {
         Self {
             hosts_mount: guard.hosts_mount(),
+            hostname_mount: guard.hostname_mount(),
             resolv_mount: guard.resolv_mount(),
             resolv_intermediate_mount: guard.resolv_intermediate_mount(),
             empty_path: guard.empty_path(),
@@ -567,6 +572,7 @@ impl<'a> MountSources<'a> {
     ) -> Self {
         Self {
             hosts_mount,
+            hostname_mount: None,
             resolv_mount,
             resolv_intermediate_mount: None,
             empty_path,
@@ -577,6 +583,9 @@ impl<'a> MountSources<'a> {
     }
 }
 
+/// The sandbox's host name: `uname -n`, `/etc/hosts` and `/etc/hostname`.
+const JAIL_HOSTNAME: &str = "ai-sandbox";
+
 pub struct SandboxGuard {
     hosts_path: PathBuf,
     /// Where to mount the private hosts file inside the sandbox.
@@ -584,6 +593,9 @@ pub struct SandboxGuard {
     /// target so the symlink inherited from --ro-bind /etc resolves.
     /// If it is a regular file, this is /etc/hosts itself.
     hosts_dest: PathBuf,
+    /// The sandbox's `/etc/hostname` and the host path it covers. `None`
+    /// when the host has no such file.
+    hostname_file: Option<(PathBuf, PathBuf)>,
     resolv_path: Option<PathBuf>,
     /// Where to mount the resolv temp file inside the sandbox.
     /// If /etc/resolv.conf is a symlink, this is the symlink target
@@ -609,6 +621,12 @@ impl SandboxGuard {
 
     fn hosts_mount(&self) -> (&Path, &Path) {
         (&self.hosts_path, &self.hosts_dest)
+    }
+
+    fn hostname_mount(&self) -> Option<(&Path, &Path)> {
+        self.hostname_file
+            .as_ref()
+            .map(|(src, dest)| (src.as_path(), dest.as_path()))
     }
 
     fn resolv_mount(&self) -> Option<(&Path, &Path)> {
@@ -641,6 +659,9 @@ impl SandboxGuard {
 impl Drop for SandboxGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.hosts_path);
+        if let Some((ref p, _)) = self.hostname_file {
+            let _ = std::fs::remove_file(p);
+        }
         if let Some(ref p) = self.resolv_path {
             let _ = std::fs::remove_file(p);
         }
@@ -656,6 +677,7 @@ impl SandboxGuard {
         SandboxGuard {
             hosts_path: path,
             hosts_dest: PathBuf::from("/etc/hosts"),
+            hostname_file: None,
             resolv_path: None,
             resolv_dest: None,
             resolv_intermediate_dest: None,
@@ -955,6 +977,15 @@ fn trusted_binary_metadata(
 }
 
 fn new_hosts_file() -> Result<(PathBuf, std::fs::File), String> {
+    new_private_file("bwrap-hosts", "temp hosts file")
+}
+
+/// An owner-only tempfile named `<prefix>.<pid>.<nonce>.<attempt>`, created
+/// exclusively so no other process can have placed it first.
+fn new_private_file(
+    prefix: &str,
+    what: &str,
+) -> Result<(PathBuf, std::fs::File), String> {
     let tmp = std::env::temp_dir();
 
     for attempt in 0..128_u32 {
@@ -962,34 +993,72 @@ fn new_hosts_file() -> Result<(PathBuf, std::fs::File), String> {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         let name =
-            format!("bwrap-hosts.{}.{}.{}", std::process::id(), nonce, attempt);
+            format!("{prefix}.{}.{}.{}", std::process::id(), nonce, attempt);
         let path = tmp.join(name);
 
-        match OpenOptions::new().create_new(true).write(true).open(&path) {
-            Ok(file) => {
-                let _ = std::fs::set_permissions(
-                    &path,
-                    std::fs::Permissions::from_mode(0o600),
-                );
-                return Ok((path, file));
-            }
+        match OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(file) => return Ok((path, file)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => {
-                return Err(format!("Failed to create temp hosts file: {e}"));
+                return Err(format!("Failed to create {what}: {e}"));
             }
         }
     }
 
-    Err(
-        "Failed to create unique temp hosts file after multiple attempts"
-            .into(),
-    )
+    Err(format!(
+        "Failed to create unique {what} after multiple attempts"
+    ))
 }
 
-pub fn check() -> Result<(), String> {
+/// First bubblewrap release with the fix for CVE-2026-87766
+/// (GHSA-pxhw-h44j-8pfx): before it, a symlink in a directory bubblewrap
+/// sets up could send a file it creates to a path outside the sandbox.
+const BWRAP_SETUP_FIX: [u32; 3] = [0, 12, 0];
+
+/// `bubblewrap 0.11.2` -> `[0, 11, 2]`. A part that is missing counts as
+/// zero; anything that does not start as a version is `None`.
+fn parse_bwrap_version(output: &str) -> Option<[u32; 3]> {
+    let version = output.trim().strip_prefix("bubblewrap ")?;
+    let mut parts = version.split('.');
+    let mut parsed = [0; 3];
+    for (index, slot) in parsed.iter_mut().enumerate() {
+        let Some(part) = parts.next() else { break };
+        let digits = part
+            .find(|c: char| !c.is_ascii_digit())
+            .map_or(part, |end| &part[..end]);
+        match digits.parse() {
+            Ok(number) => *slot = number,
+            Err(_) if index == 0 => return None,
+            Err(_) => break,
+        }
+    }
+    Some(parsed)
+}
+
+fn old_bwrap_note(version_output: &str) -> Option<String> {
+    let version = parse_bwrap_version(version_output)?;
+    if version >= BWRAP_SETUP_FIX {
+        return None;
+    }
+    let [major, minor, patch] = version;
+    Some(format!(
+        "bubblewrap {major}.{minor}.{patch} is older than 0.12.0, the \
+         release that fixes CVE-2026-87766; update it, unless your \
+         distribution already carries the fix in this version"
+    ))
+}
+
+pub fn check() -> Result<Option<String>, String> {
     let bwrap = bwrap_binary_path()?;
     match Command::new(&bwrap).arg("--version").output() {
-        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) if out.status.success() => {
+            Ok(old_bwrap_note(&String::from_utf8_lossy(&out.stdout)))
+        }
         Ok(_) => Err(format!(
             "bwrap found at {} but returned an error. Check your installation.",
             bwrap.display()
@@ -1004,10 +1073,11 @@ pub fn check() -> Result<(), String> {
 pub fn prepare() -> Result<SandboxGuard, String> {
     let (path, mut file) = new_hosts_file()?;
     let hosts_dest = resolved_hosts_dest();
-    let contents =
-        b"127.0.0.1 localhost ai-sandbox\n::1       localhost ai-sandbox\n";
+    let contents = format!(
+        "127.0.0.1 localhost {JAIL_HOSTNAME}\n::1       localhost {JAIL_HOSTNAME}\n"
+    );
 
-    file.write_all(contents)
+    file.write_all(contents.as_bytes())
         .map_err(|e| format!("Failed to create temp hosts file: {e}"))?;
     file.sync_all()
         .map_err(|e| format!("Failed to sync temp hosts file: {e}"))?;
@@ -1018,16 +1088,41 @@ pub fn prepare() -> Result<SandboxGuard, String> {
     let deny_file_path = new_deny_file()?;
     let deny_dir_path = new_deny_dir()?;
 
-    Ok(SandboxGuard {
+    let mut guard = SandboxGuard {
         hosts_path: path,
         hosts_dest,
+        hostname_file: None,
         resolv_path,
         resolv_dest,
         resolv_intermediate_dest,
         empty_path,
         deny_file_path,
         deny_dir_path,
-    })
+    };
+    guard.hostname_file = new_hostname_file(Path::new("/etc/hostname"))?;
+    Ok(guard)
+}
+
+/// Replace a regular hostname file at its own path. A symlink may point to a
+/// shared file or outside the sandbox's base mounts.
+fn new_hostname_file(
+    dest: &Path,
+) -> Result<Option<(PathBuf, PathBuf)>, String> {
+    if !dest
+        .symlink_metadata()
+        .is_ok_and(|metadata| metadata.is_file())
+    {
+        return Ok(None);
+    }
+    let (path, mut file) =
+        new_private_file("ai-jail-hostname", "temp hostname file")?;
+    file.write_all(format!("{JAIL_HOSTNAME}\n").as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&path);
+            format!("Failed to write temp hostname file: {e}")
+        })?;
+    Ok(Some((path, dest.to_path_buf())))
 }
 
 fn resolved_hosts_dest() -> PathBuf {
@@ -2384,12 +2479,22 @@ fn discover_mounts_full(
         (vec![], vec![])
     };
     let mounts = MountSet {
-        base: discover_base(
-            sources.hosts_mount,
-            sources.resolv_mount,
-            sources.resolv_intermediate_mount,
-            verbose,
-        ),
+        base: {
+            let mut base = discover_base(
+                sources.hosts_mount,
+                sources.resolv_mount,
+                sources.resolv_intermediate_mount,
+                verbose,
+            );
+            // After the /etc bind it covers.
+            if let Some((src, dest)) = sources.hostname_mount {
+                base.push(Mount::FileRoBind {
+                    src: src.into(),
+                    dest: dest.into(),
+                });
+            }
+            base
+        },
         sys_masks: {
             let mut masks = discover_sys_masks(lockdown);
             if (!display_mounts.is_empty() || !systemd_mounts.is_empty())
@@ -9573,6 +9678,35 @@ mod tests {
     }
 
     #[test]
+    fn prepare_names_the_jail_in_hostname_and_removes_the_file() {
+        let guard = prepare().unwrap();
+        let host = Path::new("/etc/hostname");
+        let Some((src, dest)) = guard.hostname_mount() else {
+            assert!(!host.symlink_metadata().is_ok_and(|meta| meta.is_file()));
+            return;
+        };
+        assert_eq!(std::fs::read_to_string(src).unwrap(), "ai-sandbox\n");
+        assert_eq!(dest, host);
+        let mode = std::fs::metadata(src).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "owner-only, like the hosts file");
+        let src = src.to_path_buf();
+        drop(guard);
+        assert!(!src.exists(), "the guard removes it");
+    }
+
+    #[test]
+    fn hostname_mount_skips_missing_files_and_symlinks() {
+        let (path, _file) =
+            new_private_file("hostname-test", "hostname fixture").unwrap();
+        let link = path.with_extension("link");
+        assert!(new_hostname_file(&link).unwrap().is_none());
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(new_hostname_file(&link).unwrap().is_none());
+        std::fs::remove_file(link).unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn new_session_when_not_interactive() {
         // --new-session is only used when stdin is not a terminal.
         // In CI/test environments, stdin is typically NOT a terminal,
@@ -10089,6 +10223,37 @@ nameserver 8.8.8.8
         assert_ne!(bwrap_binary_path().ok().as_ref(), Some(&bwrap));
         let _ = std::fs::remove_file(&bwrap);
         let _ = std::fs::remove_dir(&tmp);
+    }
+
+    #[test]
+    fn bwrap_version_is_read_from_its_own_output() {
+        for (output, expected) in [
+            ("bubblewrap 0.11.2\n", Some([0, 11, 2])),
+            ("bubblewrap 0.12.0", Some([0, 12, 0])),
+            ("bubblewrap 0.13\n", Some([0, 13, 0])),
+            ("bubblewrap 0.12.1-rc1\n", Some([0, 12, 1])),
+            ("bubblewrap 1.0.0\n", Some([1, 0, 0])),
+            ("bubblewrap unknown\n", None),
+            ("bwrap: unknown option\n", None),
+            ("", None),
+        ] {
+            assert_eq!(parse_bwrap_version(output), expected, "{output:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_bwrap_older_than_the_fix_gets_a_note() {
+        for old in ["0.4.0", "0.8.0", "0.11.2", "0.11.99"] {
+            let note = old_bwrap_note(&format!("bubblewrap {old}\n"))
+                .unwrap_or_else(|| panic!("no note for {old}"));
+            assert!(note.contains(old), "{note}");
+            assert!(note.contains("CVE-2026-87766"), "{note}");
+        }
+        for fixed in ["0.12.0", "0.12.1", "0.13.1", "1.0.0"] {
+            assert_eq!(old_bwrap_note(&format!("bubblewrap {fixed}\n")), None);
+        }
+        // Not a version we can read: no claim either way.
+        assert_eq!(old_bwrap_note("something else\n"), None);
     }
 
     #[test]

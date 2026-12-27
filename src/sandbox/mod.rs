@@ -1874,14 +1874,14 @@ pub fn apply_seccomp(config: &Config, verbose: bool) -> Result<(), String> {
     }
 }
 
-pub fn check() -> Result<(), String> {
+pub fn check() -> Result<Option<String>, String> {
     #[cfg(target_os = "linux")]
     {
         bwrap::check()
     }
     #[cfg(target_os = "macos")]
     {
-        seatbelt::check()
+        seatbelt::check().map(|()| None)
     }
 }
 

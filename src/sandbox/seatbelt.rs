@@ -22,6 +22,13 @@ const SYSTEM_READ_PATHS: &[&str] = &[
     "/dev",
 ];
 
+/// The links `xcode-select` keeps to the selected developer directory. The
+/// lookup tries both.
+const DEVELOPER_DIR_LINKS: &[&str] = &[
+    "/private/var/select/developer_dir",
+    "/private/var/db/xcode_select_link",
+];
+
 pub struct SandboxGuard;
 
 pub fn check() -> Result<(), String> {
@@ -141,7 +148,7 @@ pub fn build(
     } else {
         None
     };
-    let (profile, ssh_agent) =
+    let (profile, sockets) =
         build_profile(config, project_dir, verbose, sandbox_tty, proxy_port)?;
     let launch = super::build_launch_command(config);
 
@@ -153,8 +160,17 @@ pub fn build(
     cmd.current_dir(project_dir);
 
     apply_child_env(&mut cmd, config, proxy_port, codex_ps_shim.as_deref());
-    if let Some(socket) = ssh_agent {
+    if let Some(socket) = sockets.ssh_agent {
         cmd.env("SSH_AUTH_SOCK", socket);
+    }
+    // Match the Linux backend: point both Docker-compatible and native
+    // Podman clients at the exact socket admitted by the Seatbelt profile.
+    // This is especially important for rootless Podman and Colima, whose
+    // sockets are not at the Docker default path.
+    if let Some(socket) = sockets.docker {
+        let endpoint = format!("unix://{}", socket.display());
+        cmd.env("DOCKER_HOST", &endpoint);
+        cmd.env("CONTAINER_HOST", endpoint);
     }
 
     // The profile only grants RW inside the dedicated session scratch
@@ -291,19 +307,6 @@ fn apply_child_env(
 
     cmd.envs(super::devin_child_env(config));
 
-    // Match the Linux backend: when container-engine access is explicitly
-    // enabled, point both Docker-compatible and native Podman clients at the
-    // exact socket admitted by the Seatbelt profile. This is especially
-    // important for rootless Podman and Colima, whose sockets are not at the
-    // Docker default path.
-    if docker_active(config, config.lockdown_enabled())
-        && let Some(socket) = macos_docker_socket()
-    {
-        let endpoint = format!("unix://{}", socket.display());
-        cmd.env("DOCKER_HOST", &endpoint);
-        cmd.env("CONTAINER_HOST", endpoint);
-    }
-
     // Filtered egress: force the proxy env onto the child, pointing at
     // the outer proxy's loopback TCP port. Emitted after the env_pass
     // application above: Command::env replaces earlier values, so a
@@ -349,8 +352,8 @@ fn build_profile(
     verbose: bool,
     sandbox_tty: Option<&Path>,
     proxy_port: Option<u16>,
-) -> Result<(String, Option<PathBuf>), String> {
-    let (profile, ssh_agent) =
+) -> Result<(String, HostSockets), String> {
+    let (profile, sockets) =
         generate_launch_profile(config, project_dir, sandbox_tty, proxy_port)?;
 
     if verbose {
@@ -360,7 +363,7 @@ fn build_profile(
         }
     }
 
-    Ok((profile, ssh_agent))
+    Ok((profile, sockets))
 }
 
 fn canonicalize_or_keep(p: &Path) -> PathBuf {
@@ -447,12 +450,19 @@ fn generate_sbpl_profile_for_tty(
         .map(|(profile, _)| profile)
 }
 
+/// Host sockets the profile admits. The child is pointed at these resolved
+/// paths, so it never has to follow a link the profile does not grant.
+struct HostSockets {
+    ssh_agent: Option<PathBuf>,
+    docker: Option<PathBuf>,
+}
+
 fn generate_launch_profile(
     config: &Config,
     project_dir: &Path,
     sandbox_tty: Option<&Path>,
     proxy_port: Option<u16>,
-) -> Result<(String, Option<PathBuf>), String> {
+) -> Result<(String, HostSockets), String> {
     #[cfg(not(test))]
     crate::config_store::validate_project_dir(&canonicalize_or_keep(
         project_dir,
@@ -511,7 +521,26 @@ fn generate_launch_profile(
     );
     let ssh_agent = if ssh_active(config) {
         std::env::var_os("SSH_AUTH_SOCK").and_then(|path| {
-            resolve_ssh_agent(Path::new(&path), &user_deny_paths)
+            resolve_host_socket(Path::new(&path), &user_deny_paths)
+        })
+    } else {
+        None
+    };
+    // Shared with Linux: honours $DOCKER_HOST before the well-known paths.
+    // Docker Desktop, Colima, and `podman machine` place their socket under
+    // $HOME, and OrbStack links /var/run/docker.sock to one there.
+    let docker_socket = if docker_active(config, lockdown) {
+        super::docker_socket().and_then(|path| {
+            let socket = resolve_host_socket(&path, &user_deny_paths);
+            if socket.is_none() {
+                output::warn(&format!(
+                    "Docker socket {} is not shared: a --deny-path, --mask \
+                     or --hide-dotdir covers it, or its resolved path is too \
+                     long for a Unix socket",
+                    path.display()
+                ));
+            }
+            socket
         })
     } else {
         None
@@ -603,7 +632,7 @@ fn generate_launch_profile(
         &write_deny_paths,
         is_claude,
     );
-    push_docker_section(&mut profile, docker_active(config, lockdown));
+    push_docker_section(&mut profile, docker_socket.as_deref());
     // These must follow all write grants, including the optional Docker socket
     // rule emitted above, because SBPL uses last-match-wins semantics.
     push_git_metadata_write_denies(&mut profile, config, project_dir, lockdown);
@@ -612,13 +641,20 @@ fn generate_launch_profile(
         &devin_installation_paths,
     );
 
-    Ok((profile, ssh_agent))
+    Ok((
+        profile,
+        HostSockets {
+            ssh_agent,
+            docker: docker_socket,
+        },
+    ))
 }
 
-/// Resolve the ambient socket before exposing it. Walk each link and its
-/// ancestors so an explicit restriction still applies when a link leads
-/// outside the restricted directory. The child uses the resolved path.
-fn resolve_ssh_agent(path: &Path, denied: &[PathBuf]) -> Option<PathBuf> {
+/// Resolve an ambient socket (the SSH agent or the Docker daemon) before
+/// exposing it. Walk each link and its ancestors so an explicit restriction
+/// still applies when a link leads outside the restricted directory. The
+/// child uses the resolved path.
+fn resolve_host_socket(path: &Path, denied: &[PathBuf]) -> Option<PathBuf> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     use std::path::Component;
 
@@ -764,6 +800,25 @@ fn push_ancestor_metadata_rules(profile: &mut String, read_paths: &[PathBuf]) {
             "(allow file-read-metadata (literal \"{escaped}\"))\n"
         ));
     }
+}
+
+/// Let a sandboxed process follow the `xcode-select` links that exist: read
+/// the link itself, and stat() the directories above it.
+fn push_developer_dir_link_rules(
+    profile: &mut String,
+    links: &[impl AsRef<Path>],
+) {
+    let links: Vec<PathBuf> = links
+        .iter()
+        .map(|link| link.as_ref().to_path_buf())
+        .filter(|link| link.is_symlink())
+        .collect();
+    for link in &links {
+        let escaped = sbpl_escape(link.to_string_lossy().as_ref());
+        profile
+            .push_str(&format!("(allow file-read* (literal \"{escaped}\"))\n"));
+    }
+    push_ancestor_metadata_rules(profile, &links);
 }
 
 /// Grant read-metadata on a path that *is* a symlink, using the path as
@@ -1249,6 +1304,12 @@ fn push_file_read_section(
     );
     profile
         .push_str("(allow file-read* (literal \"/private/var/select/sh\"))\n");
+    // /usr/bin/git, clang, make, python3 and the like are stubs that look up
+    // the selected developer directory through these links, and fail when one
+    // of them exists but cannot be read. This allows only the links and
+    // stat() of the directories above them; macos_read_paths grants the
+    // bundle of a selected Xcode.app.
+    push_developer_dir_link_rules(profile, DEVELOPER_DIR_LINKS);
     if is_claude {
         // /tmp is a symlink into /private/tmp; push_path_rule
         // canonicalizes every path it emits, so the write grant for
@@ -1517,16 +1578,20 @@ fn docker_active(config: &Config, lockdown: bool) -> bool {
     config.docker_enabled() && config.browser_profile().is_none() && !lockdown
 }
 
-fn push_docker_section(profile: &mut String, active: bool) {
-    if !active {
-        return;
-    }
-    let Some(sock) = macos_docker_socket() else {
+/// `--docker`. Seatbelt checks a Unix-socket connect as `network-outbound`
+/// against the resolved path. Name that one socket, so the daemon stays
+/// reachable when the network is filtered or off.
+fn push_docker_section(profile: &mut String, socket: Option<&Path>) {
+    let Some(socket) = socket else {
         return;
     };
-    let escaped = sbpl_path(&sock);
+    let escaped = sbpl_path(socket);
     profile.push_str("; Docker socket\n");
     profile.push_str(&format!("(allow file-write* (literal \"{escaped}\"))\n"));
+    profile.push_str("(allow system-socket (socket-domain AF_UNIX))\n");
+    profile.push_str(&format!(
+        "(allow network-outbound (remote unix-socket (path-literal \"{escaped}\")))\n"
+    ));
     profile.push('\n');
 }
 
@@ -1609,6 +1674,38 @@ fn application_bundle_root(path: &Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// The Xcode.app selected with `xcode-select`: the whole bundle, as its tools
+/// load frameworks from outside the developer directory. `None` unless every
+/// existing link leads to the same `Contents/Developer` of an Xcode.app, so
+/// that no other target of a link becomes readable. The standalone command
+/// line tools need nothing, as /Library is readable already.
+fn selected_xcode_bundle(links: &[impl AsRef<Path>]) -> Option<PathBuf> {
+    let mut selected: Option<PathBuf> = None;
+    for link in links {
+        let link = link.as_ref();
+        match std::fs::symlink_metadata(link) {
+            Ok(metadata) if metadata.is_symlink() => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                continue;
+            }
+            _ => return None,
+        }
+        let dir = std::fs::canonicalize(link).ok()?;
+        if selected.as_ref().is_some_and(|other| *other != dir) {
+            return None;
+        }
+        selected = Some(dir);
+    }
+
+    let dir = selected?;
+    let bundle = dir.ancestors().nth(2)?;
+    let is_xcode = bundle.extension().is_some_and(|ext| ext == "app")
+        && dir == bundle.join("Contents/Developer")
+        && dir.join("usr/bin/xcodebuild").is_file()
+        && bundle.join("Contents/MacOS/Xcode").is_file();
+    is_xcode.then(|| bundle.to_path_buf())
 }
 
 /// Prepare the real launch's session directory with mode 0700.
@@ -1856,13 +1953,6 @@ fn macos_atomic_write_paths(config: &Config) -> Vec<PathBuf> {
         .collect()
 }
 
-fn macos_docker_socket() -> Option<PathBuf> {
-    // Shared with Linux: honours $DOCKER_HOST before the well-known
-    // paths. Docker Desktop, Colima, and `podman machine` all place
-    // their socket under $HOME rather than /var/run/docker.sock.
-    super::docker_socket()
-}
-
 fn macos_read_paths(config: &Config, project_dir: &Path) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     let mut push_unique = |p: PathBuf| {
@@ -1912,6 +2002,10 @@ fn macos_read_paths(config: &Config, project_dir: &Path) -> Vec<PathBuf> {
             // allow in every profile.
             push_unique(canonicalize_or_keep(&pb));
         }
+    }
+
+    if let Some(bundle) = selected_xcode_bundle(DEVELOPER_DIR_LINKS) {
+        push_unique(bundle);
     }
 
     let browser_mode = config.browser_profile().is_some();
@@ -3474,12 +3568,13 @@ mod tests {
     #[test]
     fn build_child_env_points_container_clients_at_admitted_socket() {
         let _env = ENV_LOCK.lock().unwrap();
-        let root = std::env::temp_dir().join(format!(
-            "ai-jail-seatbelt-container-env-{}",
-            std::process::id()
-        ));
+        // Short: the child gets the resolved path, which must still fit
+        // Darwin's 104-byte Unix socket limit.
+        let root = std::env::temp_dir()
+            .join(format!("aj-cenv-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
         let socket = root.join("podman.sock");
         let _listener =
             std::os::unix::net::UnixListener::bind(&socket).unwrap();
@@ -3711,7 +3806,7 @@ mod tests {
     #[test]
     fn ssh_agent_socket_reached_through_symlinks() {
         // Agents such as 1Password are often reached through a symlinked
-        // SSH_AUTH_SOCK. `resolve_ssh_agent` resolves the symlink chain and
+        // SSH_AUTH_SOCK. `resolve_host_socket` resolves the symlink chain and
         // forwards the canonical socket path to both Seatbelt and the child.
         let _env = ENV_LOCK.lock().unwrap();
         let (root, project, socket, _listener) = ssh_agent_fixture("ssh-ln");
@@ -3754,6 +3849,160 @@ mod tests {
             assert!(
                 !connects_under_profile(&denied_profile, &socket),
                 "a deny-path on the links must keep the agent closed"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn docker_reaches_its_socket_with_the_network_off() {
+        // The default posture here is offline, so only the socket rule can
+        // let the connect through. OrbStack links /var/run/docker.sock to
+        // its socket; the profile and the child both use the resolved path.
+        let _env = ENV_LOCK.lock().unwrap();
+        let (root, project, socket, _listener) = ssh_agent_fixture("dock");
+        // A dot dir under HOME, so --hide-dotdir can name it.
+        let links = root.join(".l");
+        std::fs::create_dir(&links).unwrap();
+        let link = links.join("docker.sock");
+        std::os::unix::fs::symlink(&socket, &link).unwrap();
+        let _home = EnvVarGuard::set("HOME", &root);
+        let _docker_host = EnvVarGuard::set(
+            "DOCKER_HOST",
+            format!("unix://{}", link.display()),
+        );
+        let _container_host = EnvVarGuard::remove("CONTAINER_HOST");
+        let docker = Config {
+            command: vec!["bash".into()],
+            no_mise: Some(true),
+            no_docker: Some(false),
+            ..Config::default()
+        };
+        let rule = ssh_agent_rule(&socket);
+        let child_env = |config: &Config, key: &str| {
+            build(config, &project, false, None, None)
+                .unwrap()
+                .get_envs()
+                .find(|(name, _)| *name == key)
+                .and_then(|(_, value)| value.map(OsStr::to_os_string))
+        };
+
+        let profile = generate_sbpl_profile(&docker, &project);
+        assert!(profile.contains(&rule), "missing {rule}:\n{profile}");
+        let endpoint = format!("unix://{}", socket.display());
+        for key in ["DOCKER_HOST", "CONTAINER_HOST"] {
+            assert_eq!(
+                child_env(&docker, key).as_deref(),
+                Some(OsStr::new(&endpoint)),
+                "{key}"
+            );
+        }
+
+        let closed = [
+            (
+                "no --docker",
+                Config {
+                    no_docker: Some(true),
+                    ..docker.clone()
+                },
+            ),
+            (
+                "lockdown",
+                Config {
+                    lockdown: Some(true),
+                    ..docker.clone()
+                },
+            ),
+            (
+                "browser",
+                Config {
+                    browser_profile: Some("soft".into()),
+                    ..docker.clone()
+                },
+            ),
+            // As for the SSH agent, a restriction on the links wins.
+            (
+                "deny-path",
+                Config {
+                    deny_paths: vec![links.clone()],
+                    ..docker.clone()
+                },
+            ),
+            (
+                "mask",
+                Config {
+                    mask: vec![link.clone()],
+                    ..docker.clone()
+                },
+            ),
+            (
+                "hide-dotdir",
+                Config {
+                    hide_dotdirs: vec![".l".into()],
+                    ..docker.clone()
+                },
+            ),
+        ];
+        for (label, config) in &closed {
+            let other = generate_sbpl_profile(config, &project);
+            assert!(!other.contains(&rule), "{label}");
+            assert_eq!(child_env(config, "DOCKER_HOST"), None, "{label}");
+        }
+
+        if can_run_live_connect_check() {
+            assert!(
+                connects_under_profile(&profile, &socket),
+                "--docker must reach the daemon socket with the network off"
+            );
+            for (label, config) in &closed {
+                assert!(
+                    !connects_under_profile(
+                        &generate_sbpl_profile(config, &project),
+                        &socket
+                    ),
+                    "{label}: the daemon socket must stay closed"
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn docker_desktop_socket_stays_reachable_in_the_hidden_docker_dir() {
+        // Docker Desktop's socket is ~/.docker/run/docker.sock, and the
+        // profile hides ~/.docker. That hide covers reads, not the connect.
+        let _env = ENV_LOCK.lock().unwrap();
+        let (root, project, _agent, _agent_listener) = ssh_agent_fixture("dd");
+        let run = root.join(".docker/run");
+        std::fs::create_dir_all(&run).unwrap();
+        let socket = run.join("docker.sock");
+        let _listener =
+            std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let _home = EnvVarGuard::set("HOME", &root);
+        let _docker_host = EnvVarGuard::remove("DOCKER_HOST");
+        let _container_host = EnvVarGuard::remove("CONTAINER_HOST");
+        let _runtime = EnvVarGuard::remove("XDG_RUNTIME_DIR");
+        let config = Config {
+            command: vec!["bash".into()],
+            no_mise: Some(true),
+            no_docker: Some(false),
+            ..Config::default()
+        };
+
+        let profile = generate_sbpl_profile(&config, &project);
+        let hide = format!(
+            "(deny file-read* (subpath \"{}\"))",
+            root.join(".docker").display()
+        );
+        assert!(profile.contains(&hide), "missing {hide}:\n{profile}");
+        let rule = ssh_agent_rule(&socket);
+        assert!(profile.contains(&rule), "missing {rule}:\n{profile}");
+        if can_run_live_connect_check() {
+            assert!(
+                connects_under_profile(&profile, &socket),
+                "--docker must reach Docker Desktop's socket"
             );
         }
 
@@ -3892,6 +4141,189 @@ mod tests {
         assert!(profile.contains(
             "(allow file-read* (literal \"/private/var/select/sh\"))"
         ));
+    }
+
+    #[test]
+    fn selected_xcode_bundle_needs_links_to_one_xcode() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir()
+            .join(format!("ai-jail-seatbelt-xcode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+
+        let file = |path: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        };
+        for app in ["Xcode.app", "Xcode-beta.app", "Xcode"] {
+            file(&format!("{app}/Contents/MacOS/Xcode"));
+            file(&format!("{app}/Contents/Developer/usr/bin/xcodebuild"));
+        }
+        file("Other.app/Contents/MacOS/Other");
+        file("Other.app/Contents/Developer/usr/bin/xcodebuild");
+        file("Empty.app/Contents/MacOS/Xcode");
+        std::fs::create_dir_all(root.join("Empty.app/Contents/Developer"))
+            .unwrap();
+        file("CommandLineTools/usr/bin/make");
+        symlink(root.join("Xcode.app"), root.join("Renamed.app")).unwrap();
+
+        let links = [root.join("developer_dir"), root.join("select_link")];
+        let xcode = "Xcode.app/Contents/Developer";
+        let beta = "Xcode-beta.app/Contents/Developer";
+        let clt = "CommandLineTools";
+        // Where the two links lead, and the bundle that is readable then.
+        for (targets, bundle) in [
+            ([Some(xcode), Some(xcode)], Some("Xcode.app")),
+            ([Some(xcode), None], Some("Xcode.app")),
+            ([None, Some(beta)], Some("Xcode-beta.app")),
+            // A link to the bundle is resolved.
+            (
+                [Some("Renamed.app/Contents/Developer"), Some(xcode)],
+                Some("Xcode.app"),
+            ),
+            // Standalone command line tools, or nothing selected.
+            ([Some(clt), Some(clt)], None),
+            ([None, Some(clt)], None),
+            ([None, None], None),
+            // The links disagree, or one of them is broken.
+            ([Some(xcode), Some(beta)], None),
+            ([Some(xcode), Some(clt)], None),
+            ([Some(clt), Some(xcode)], None),
+            ([Some(xcode), Some("missing")], None),
+            ([Some("missing"), Some(xcode)], None),
+            // Not the developer directory of an Xcode.app.
+            ([Some("."), Some(".")], None),
+            ([Some("Xcode.app"), None], None),
+            ([Some("Xcode.app/Contents"), None], None),
+            ([Some("Xcode.app/Contents/Developer/usr"), None], None),
+            ([Some("Xcode/Contents/Developer"), None], None),
+            ([Some("Other.app/Contents/Developer"), None], None),
+            ([Some("Empty.app/Contents/Developer"), None], None),
+        ] {
+            for (link, target) in links.iter().zip(targets) {
+                let _ = std::fs::remove_file(link);
+                if let Some(target) = target {
+                    symlink(root.join(target), link).unwrap();
+                }
+            }
+            assert_eq!(
+                selected_xcode_bundle(&links),
+                bundle.map(|name| root.join(name)),
+                "links to {targets:?}"
+            );
+        }
+
+        // A directory in the place of a link is not a selection.
+        for link in &links {
+            let _ = std::fs::remove_file(link);
+        }
+        std::fs::create_dir(&links[0]).unwrap();
+        symlink(root.join(xcode), &links[1]).unwrap();
+        assert_eq!(selected_xcode_bundle(&links), None);
+
+        let directory_selection = root.join("Plain.app/Contents/Developer");
+        file("Plain.app/Contents/MacOS/Xcode");
+        file("Plain.app/Contents/Developer/usr/bin/xcodebuild");
+        assert_eq!(selected_xcode_bundle(&[directory_selection]), None);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn developer_dir_link_rules_cover_the_directories_above() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir()
+            .join(format!("ai-jail-seatbelt-devlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("db")).unwrap();
+        std::fs::create_dir_all(root.join("select")).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let link = root.join("db/xcode_select_link");
+        let missing = root.join("select/developer_dir");
+        symlink("/Library/Developer/CommandLineTools", &link).unwrap();
+
+        let mut profile = String::new();
+        push_developer_dir_link_rules(&mut profile, &[&missing, &link]);
+
+        let read = |path: &Path| {
+            format!("(allow file-read* (literal \"{}\"))\n", path.display())
+        };
+        let stat = |path: &Path| {
+            format!(
+                "(allow file-read-metadata (literal \"{}\"))\n",
+                path.display()
+            )
+        };
+        assert!(profile.contains(&read(&link)), "{profile}");
+        assert!(profile.contains(&stat(&root.join("db"))), "{profile}");
+        assert!(profile.contains(&stat(&root)), "{profile}");
+        // The directory itself is not readable, and a link that does not
+        // exist adds nothing.
+        assert!(!profile.contains(&read(&root.join("db"))), "{profile}");
+        assert!(!profile.contains("developer_dir"), "{profile}");
+        assert!(!profile.contains(&stat(&root.join("select"))), "{profile}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn selected_xcode_tools_run_in_the_sandbox() {
+        let Some(bundle) = selected_xcode_bundle(DEVELOPER_DIR_LINKS) else {
+            eprintln!("skipped: no Xcode.app is selected");
+            return;
+        };
+        if already_sandboxed() {
+            eprintln!("skipped: already in a sandbox");
+            return;
+        }
+
+        let project = std::env::current_dir().unwrap();
+        for lockdown in [false, true] {
+            let config = Config {
+                command: vec!["bash".into()],
+                lockdown: Some(lockdown),
+                ..Config::default()
+            };
+            let profile = generate_sbpl_profile(&config, &project);
+            let run = |tool: &str, arg: &str| {
+                let output = Command::new("/usr/bin/sandbox-exec")
+                    .args(["-p", &profile, "--", tool, arg])
+                    .env_remove("DEVELOPER_DIR")
+                    .env_remove("TOOLCHAINS")
+                    .output()
+                    .expect("failed to run sandbox-exec");
+                assert!(
+                    output.status.success(),
+                    "{tool} must run with lockdown {lockdown}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                String::from_utf8(output.stdout).unwrap()
+            };
+
+            // /usr/bin/clang is a stub. The clang it starts prints its own
+            // directory, which tells the selected Xcode from the standalone
+            // command line tools.
+            let version = run("/usr/bin/clang", "--version");
+            let installed_dir = version
+                .lines()
+                .find_map(|line| line.strip_prefix("InstalledDir: "))
+                .expect("clang must print its directory");
+            assert!(
+                std::fs::canonicalize(installed_dir)
+                    .unwrap()
+                    .starts_with(&bundle),
+                "clang must run from {}, not {installed_dir} \
+                 (lockdown {lockdown})",
+                bundle.display()
+            );
+            // The standalone command line tools have no working xcodebuild.
+            let version = run("/usr/bin/xcodebuild", "-version");
+            assert!(version.starts_with("Xcode "), "{version}");
+        }
     }
 
     #[test]

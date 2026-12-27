@@ -62,7 +62,9 @@ install -Dm755 target/release/ai-jail ~/.local/bin/ai-jail
 ```
 
 Linux requires `bwrap` (`bubblewrap`): `pacman -S bubblewrap`,
-`apt install bubblewrap`, or `dnf install bubblewrap`. `BWRAP_BIN` is accepted
+`apt install bubblewrap`, or `dnf install bubblewrap`. Prefer 0.12.0 or later,
+which fixes CVE-2026-87766, or a distribution package that carries the fix;
+`ai-jail status` tells you when the version is older. `BWRAP_BIN` is accepted
 only when it canonically resolves to a root-owned executable that is not
 group- or world-writable, or to an executable with no write bits under a
 `/nix/store` whose own owner is root (or an unmapped owner inside a user
@@ -470,6 +472,9 @@ container engine` OPEN grant; no preset enables it. ai-jail checks
 `XDG_RUNTIME_DIR` and `/run/user/<uid>`, common Docker Desktop/Colima paths,
 then rootful Podman and Docker sockets. TCP/SSH endpoints are not mounted. The
 resolved endpoint is forwarded as both `DOCKER_HOST` and `CONTAINER_HOST`.
+On macOS that is the socket's real path, and it stays reachable when the
+network is filtered or off, unless `--deny-path`, `--mask` or `--hide-dotdir`
+covers it.
 `~/.docker` is not broadly mounted; registry credentials are a separate grant.
 `--systemd-user` exposes only explicit user-bus sockets, but can still ask the
 host user manager to run services.
@@ -1262,8 +1267,12 @@ entirely with `--no-mise`.
 ## Platform and threat model
 
 Linux uses namespace isolation and, where available, Landlock, seccomp, and
-resource limits. macOS has no global filesystem reads, network, or host IPC by
-default; `--agent-state` and other state mounts work on both platforms.
+resource limits. Its sandbox hostname is `ai-sandbox`; a regular
+`/etc/hostname` file reports the same name inside the sandbox.
+macOS has no global filesystem reads, network, or host IPC by default;
+`--agent-state` and other state mounts work on both platforms.
+An Xcode.app selected with `xcode-select` is readable, so its `clang`, `make`,
+and `python3` work.
 Overlay maps are copy-on-write on Linux only; on macOS they are honored as
 read-only maps. `sandbox-exec` is deprecated and neither backend protects
 against kernel/driver vulnerabilities, terminal emulator vulnerabilities, or
