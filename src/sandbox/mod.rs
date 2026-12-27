@@ -1885,6 +1885,19 @@ pub fn check() -> Result<(), String> {
     }
 }
 
+/// Something worth knowing about an installed backend that works; see
+/// `bwrap::backend_note`. Nothing on macOS.
+pub fn backend_note() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        bwrap::backend_note()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 /// macOS only: refuse to nest Seatbelt (no-op on Linux).
 pub fn check_not_nested(dry_run: bool) -> Result<(), String> {
     #[cfg(target_os = "macos")]

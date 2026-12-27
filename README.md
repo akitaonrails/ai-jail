@@ -62,7 +62,9 @@ install -Dm755 target/release/ai-jail ~/.local/bin/ai-jail
 ```
 
 Linux requires `bwrap` (`bubblewrap`): `pacman -S bubblewrap`,
-`apt install bubblewrap`, or `dnf install bubblewrap`. `BWRAP_BIN` is accepted
+`apt install bubblewrap`, or `dnf install bubblewrap`. Prefer 0.12.0 or later,
+which fixes CVE-2026-87766, or a distribution package that carries the fix;
+`ai-jail status` tells you when the version is older. `BWRAP_BIN` is accepted
 only when it canonically resolves to a root-owned executable that is not
 group- or world-writable, or to an executable with no write bits under a
 `/nix/store` whose own owner is root (or an unmapped owner inside a user

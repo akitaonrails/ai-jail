@@ -1014,6 +1014,53 @@ fn new_private_file(
     ))
 }
 
+/// First bubblewrap release with the fix for CVE-2026-87766
+/// (GHSA-pxhw-h44j-8pfx): before it, a symlink in a directory bubblewrap
+/// sets up could send a file it creates to a path outside the sandbox.
+const BWRAP_SETUP_FIX: [u32; 3] = [0, 12, 0];
+
+/// `bubblewrap 0.11.2` -> `[0, 11, 2]`. A part that is missing counts as
+/// zero; anything that does not start as a version is `None`.
+fn parse_bwrap_version(output: &str) -> Option<[u32; 3]> {
+    let version = output.trim().strip_prefix("bubblewrap ")?;
+    let mut parts = version.split('.');
+    let mut parsed = [0; 3];
+    for (index, slot) in parsed.iter_mut().enumerate() {
+        let Some(part) = parts.next() else { break };
+        let digits = part
+            .find(|c: char| !c.is_ascii_digit())
+            .map_or(part, |end| &part[..end]);
+        match digits.parse() {
+            Ok(number) => *slot = number,
+            Err(_) if index == 0 => return None,
+            Err(_) => break,
+        }
+    }
+    Some(parsed)
+}
+
+fn old_bwrap_note(version_output: &str) -> Option<String> {
+    let version = parse_bwrap_version(version_output)?;
+    if version >= BWRAP_SETUP_FIX {
+        return None;
+    }
+    let [major, minor, patch] = version;
+    Some(format!(
+        "bubblewrap {major}.{minor}.{patch} is older than 0.12.0, the \
+         release that fixes CVE-2026-87766; update it, unless your \
+         distribution already carries the fix in this version"
+    ))
+}
+
+/// A note about the installed bubblewrap, or `None` when there is nothing
+/// to say. Never a refusal: distributions carry fixes without changing the
+/// version, so the number alone does not prove that one is missing.
+pub fn backend_note() -> Option<String> {
+    let bwrap = bwrap_binary_path().ok()?;
+    let out = Command::new(&bwrap).arg("--version").output().ok()?;
+    old_bwrap_note(&String::from_utf8_lossy(&out.stdout))
+}
+
 pub fn check() -> Result<(), String> {
     let bwrap = bwrap_binary_path()?;
     match Command::new(&bwrap).arg("--version").output() {
@@ -10165,6 +10212,37 @@ nameserver 8.8.8.8
         assert_ne!(bwrap_binary_path().ok().as_ref(), Some(&bwrap));
         let _ = std::fs::remove_file(&bwrap);
         let _ = std::fs::remove_dir(&tmp);
+    }
+
+    #[test]
+    fn bwrap_version_is_read_from_its_own_output() {
+        for (output, expected) in [
+            ("bubblewrap 0.11.2\n", Some([0, 11, 2])),
+            ("bubblewrap 0.12.0", Some([0, 12, 0])),
+            ("bubblewrap 0.13\n", Some([0, 13, 0])),
+            ("bubblewrap 0.12.1-rc1\n", Some([0, 12, 1])),
+            ("bubblewrap 1.0.0\n", Some([1, 0, 0])),
+            ("bubblewrap unknown\n", None),
+            ("bwrap: unknown option\n", None),
+            ("", None),
+        ] {
+            assert_eq!(parse_bwrap_version(output), expected, "{output:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_bwrap_older_than_the_fix_gets_a_note() {
+        for old in ["0.4.0", "0.8.0", "0.11.2", "0.11.99"] {
+            let note = old_bwrap_note(&format!("bubblewrap {old}\n"))
+                .unwrap_or_else(|| panic!("no note for {old}"));
+            assert!(note.contains(old), "{note}");
+            assert!(note.contains("CVE-2026-87766"), "{note}");
+        }
+        for fixed in ["0.12.0", "0.12.1", "0.13.1", "1.0.0"] {
+            assert_eq!(old_bwrap_note(&format!("bubblewrap {fixed}\n")), None);
+        }
+        // Not a version we can read: no claim either way.
+        assert_eq!(old_bwrap_note("something else\n"), None);
     }
 
     #[test]
