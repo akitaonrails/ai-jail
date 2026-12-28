@@ -153,12 +153,13 @@ present. Your WSL2 GPU driver and userspace libraries must already work in
 the distribution. Use `--no-gpu` or set `no_gpu = true` to disable
 passthrough. `--lockdown` disables it too.
 
-`Dependency tools and download hosts` opens the listed hosts only on Linux. On
-macOS it covers the tools and their caches: ai-jail points each package manager
-at the jail-owned cache with its own variable, such as `GOPATH` or
-`npm_config_cache`. Downloading needs a separate network choice there, also
-with `--toolchains`. Use `--no-toolchains` or set `no_toolchains = true` to turn
-it off. See [Dev toolchains](../README.md#dev-toolchains) for the tools covered.
+On macOS, `Dependency tools and download hosts` is called
+`Dependency tools and caches`, because it opens no hosts there. ai-jail points
+each package manager at the jail-owned cache with its own variable, such as
+`GOPATH` or `npm_config_cache`. Downloading needs a separate network choice,
+also with `--toolchains`. On both platforms, use `--no-toolchains` or set
+`no_toolchains = true` to turn the choice off. See
+[Dev toolchains](../README.md#dev-toolchains) for the tools covered.
 
 Every configurable detail also includes `Use when`, with a concrete example of
 why the authority may be needed. For example, Wayland display access is useful
@@ -191,7 +192,7 @@ The broad compatibility choices remain clearly OPEN:
   offline networking. Explicit path restrictions can suppress it.
 - Unrestricted network removes hostname filtering and destination audit
   enforcement. Closing it does not necessarily mean offline: filtered model
-  APIs, dependency registries, and manually approved hosts can remain
+  APIs, dependency registries on Linux, and manually approved hosts can remain
   reachable. `Fully closed` blocks every destination.
 - On macOS, all-host-loopback access reaches every service and port on host
   loopback. Prefer `--forward-port PORT` when the port is known.

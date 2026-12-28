@@ -637,7 +637,7 @@ fn default_registry_egress_applies(config: &config::Config) -> bool {
     // Linux only (issue #148). macOS stays offline, also with an explicit
     // `no_toolchains = false`: a config from before macOS had caches can hold
     // it, and it was never a choice about the network.
-    cfg!(target_os = "linux")
+    sandbox::REGISTRY_EGRESS
         && config.toolchains_enabled()
         && !config.lockdown_enabled()
         && config.network.is_none()

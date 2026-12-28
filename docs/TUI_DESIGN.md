@@ -26,6 +26,8 @@ developers`, and `Mostly open` and previews the resulting checklist without
   value must never render or persist. The preset never enables unrestricted
   network, arbitrary environment variables, extra directories, SSH, or
   loopback. Completed profiles retain their saved choices when reopened.
+- The dependency choice names download hosts only where it opens them. On macOS
+  it is `Dependency tools and caches`, and downloads need a network choice.
 - `Fully closed` clears all optional and granular grants. `Mostly open` opens
   unrestricted network, the full GitHub token, ambient SSH, and loopback, and
   clears granular grants. It requires the shared dialog with Cancel focused and

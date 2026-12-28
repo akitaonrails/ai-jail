@@ -920,6 +920,21 @@ fn state_grant(harness: &str, saved: Option<bool>) -> GrantSpec {
 }
 
 fn dependency_grant(harness: &str, saved: Option<bool>) -> GrantSpec {
+    if !crate::sandbox::REGISTRY_EGRESS {
+        return GrantSpec {
+            resource: "Jail-owned dependency caches".into(),
+            access: "Read toolchain binaries and write isolated caches".into(),
+            process: process_label(harness),
+            duration: format!("{}; jail-owned caches persist across runs", duration(saved)),
+            scope: "Jail-owned caches; no network destination".into(),
+            limits: "Downloaded packages execute inside the jail; downloading them needs a separate network choice".into(),
+            default: "Enabled by the first-run For developers preset; Fully closed disables it".into(),
+            consequence: "Build tools can keep dependencies between runs without accessing the host's real caches".into(),
+            remote: None,
+            authority: None,
+            risk: Risk::Allowed,
+        };
+    }
     GrantSpec {
         resource: format!(
             "Jail-owned dependency caches and filtered connections to {}",
@@ -1738,8 +1753,11 @@ fn run_sequential(
             &state_grant(harness, None),
         )?;
     }
-    let Some(review) =
-        review_choice("Review dependency tools and download hosts? [y/N/q] ")?
+    let Some(review) = review_choice(if crate::sandbox::REGISTRY_EGRESS {
+        "Review dependency tools and download hosts? [y/N/q] "
+    } else {
+        "Review dependency tools and caches? [y/N/q] "
+    })?
     else {
         return Ok(Outcome::Cancel);
     };
@@ -2596,9 +2614,13 @@ pub(crate) fn summary_text(
         writeln!(output, "  Network   All destinations are blocked")
             .expect("writing to String");
     } else if !selection.unrestricted_network {
-        writeln!(output,
-            "  Network   Every destination except the named API/dependency hosts"
-        ).expect("writing to String");
+        let hosts = if crate::sandbox::REGISTRY_EGRESS {
+            "the named API/dependency hosts"
+        } else {
+            "the hosts named below"
+        };
+        writeln!(output, "  Network   Every destination except {hosts}")
+            .expect("writing to String");
     }
     write!(
         output,

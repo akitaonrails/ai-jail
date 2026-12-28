@@ -1773,6 +1773,10 @@ pub(crate) const TOOLCHAIN_REGISTRY_HOSTS: &[&str] = &[
     "objects.githubusercontent.com", // github release assets
 ];
 
+/// Whether toolchain support opens [`TOOLCHAIN_REGISTRY_HOSTS`] on this
+/// platform. Onboarding names the hosts only where it does.
+pub(crate) const REGISTRY_EGRESS: bool = cfg!(target_os = "linux");
+
 /// Whether an unprivileged network namespace can be created, cached for the
 /// process. Filtered egress fences the sandbox in a private netns
 /// (`bwrap --unshare-net`) and fails closed if it cannot, so the auto-injected
