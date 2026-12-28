@@ -267,7 +267,7 @@ is required. Completed profiles retain their saved choices.
 | `--allow-loopback-connect` / `--no-allow-loopback-connect` | **OPEN, macOS only.** Allows outbound connections to ALL services on the host loopback interface, on every port. Off by default, trusted config/CLI only, and disabled by `--lockdown`. On Linux it is accepted for cross-platform config compatibility but has no effect. Prefer `--forward-port PORT` when one known service is sufficient.                                                                                                                                                                                                     |
 | `--worktree` / `--no-worktree`                             | Enables/disables validated linked-worktree metadata. When enabled, the per-worktree git dir and the shared common dir are writable so the agent can commit; `--lockdown` keeps both read-only.                                                                                                                                                                                                                                                                                                                                                    |
 | `--private-home` / `--no-private-home`                     | Enables/disables the default private home. Disabling it is broad host-home access.                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| `--toolchains` / `--no-toolchains`                         | The raw CLI/config default is on; first-run `For developers` also shows it selected (Linux only; issue #148). It persists dependency caches (cargo/npm/go/maven/...) in a jail-owned store and maps toolchain binaries read-only; when network posture is otherwise unset, it also allows filtered egress to package registries. `--no-toolchains` disables both; `--lockdown` disables the grant; no effect on macOS.                                                                                                                            |
+| `--toolchains` / `--no-toolchains`                         | The raw CLI/config default is on; first-run `For developers` also shows it selected. It persists dependency caches (cargo/npm/go/maven/...) in a jail-owned store and maps toolchain binaries read-only; when network posture is otherwise unset, it also allows filtered egress to package registries (Linux only). See [Dev toolchains](#dev-toolchains). `--no-toolchains` disables both; `--lockdown` disables the grant.                                                                                                                     |
 | `--github` / `--no-github`                                 | **OPEN.** Shares gh configuration read-only and the active github.com token from the host. The raw CLI/config baseline is off; first-run `For developers` preselects it visibly and requires final OPEN confirmation. Sandboxed programs can act with the token's complete authority. Prefer repository-scoped `ai-jail forge setup`.                                                                                                                                                                                                             |
 | `--aws` / `--no-aws`                                       | Enables/disables read-only `~/.aws`. Off by default; anything in the sandbox can then act as you on AWS.                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | `--kube` / `--no-kube`                                     | Enables/disables read-only `~/.kube`. Off by default; anything in the sandbox can then act as you against your clusters.                                                                                                                                                                                                                                                                                                                                                                                                                          |
@@ -583,12 +583,11 @@ untrusted code must not introduce new repository metadata.
 
 ### Dev toolchains
 
-`--toolchains` / `--no-toolchains` (on by default, **Linux only** — macOS
-seatbelt cannot express the alternate-destination cache mounts, issue #148)
-persists dependency caches across sessions without exposing your real toolchain
-state. ai-jail maps a jail-owned cache store at
-`~/.local/share/ai-jail/cache/`, separate from your host caches, so a jailed
-build can never poison what the host builds from:
+`--toolchains` / `--no-toolchains` (on by default) persists dependency caches
+across sessions without exposing your real toolchain state. ai-jail keeps a
+jail-owned cache store at `~/.local/share/ai-jail/cache/`, separate from your
+host caches, so a jailed build can never poison what the host builds from. On
+Linux it is mounted at each tool's usual path:
 
 - Rust: `~/.cargo/bin` and `~/.rustup` are mounted **read-only** so
   `cargo`/`rustc` resolve; `~/.cargo/{registry,git}` are mounted
@@ -601,6 +600,25 @@ build can never poison what the host builds from:
   `~/.m2/repository`, `~/.gradle/caches`, `~/.bun/install/cache`, and
   `~/.local/share/pnpm/store`.
 
+macOS cannot mount the store at another path (issue #148), so under the private
+home ai-jail sets the variable each tool reads instead: `CARGO_HOME`, `GOPATH`,
+`GOCACHE`, `npm_config_cache`, `PNPM_HOME`, `YARN_GLOBAL_FOLDER` (Yarn 2+),
+`BUN_INSTALL_CACHE_DIR`, `PIP_CACHE_DIR`, `UV_CACHE_DIR`, and `DENO_DIR`.
+
+- `~/.cargo/bin` and `~/.rustup` are read-only, as on Linux. Cargo's config,
+  credentials, and `bin` cannot be written in the store either.
+- Cargo reads credentials only from the store, so mapping
+  `~/.cargo/credentials.toml` has no effect. A mapped `~/.cargo/config.toml`
+  still applies to projects under your home directory. To use the host's
+  settings and cache everywhere, pass `--rw-map ~/.cargo`.
+- A tool keeps its own location if you pass its variable with `--env`, or map
+  the directory where it keeps its downloads.
+- Maven and Gradle are not covered.
+- Go and pip check certificates through macOS, so their downloads also need
+  `--macos-trustd`. uv needs `--macos-host-ipc`.
+- Yarn 2+ ignores the proxy that filtered egress relies on, so its downloads
+  need `--network`.
+
 When toolchains are enabled and the network posture is otherwise unset (no
 `--network`, no `--no-network`, not `--lockdown`, not a browser launch),
 ai-jail also default-allows filtered egress to the package registries
@@ -611,7 +629,8 @@ dependency managers actually need — `crates.io`, `registry.npmjs.org`,
 `github.com`, `codeload.github.com`, and `objects.githubusercontent.com` — so
 a fresh `npm install`/`cargo build`/`go get` works without passing
 `--allow-host`. Deny-by-default still holds: nothing else is reachable, and
-an explicit `--allow-host` set is unioned with this list. The default is
+an explicit `--allow-host` set is unioned with this list. This part is
+Linux only. The default is
 gated on an unprivileged network-namespace probe: where netns is unavailable
 (hardened kernels, some nested containers, restricted CI) it silently stays
 offline instead of breaking the launch — an explicit `--allow-host` keeps its

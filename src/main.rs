@@ -646,6 +646,15 @@ fn default_registry_egress_applies(config: &config::Config) -> bool {
             || config.browser_profile_disabled())
 }
 
+/// Whether this launch gets toolchain binaries and dependency caches. On
+/// macOS only the private home needs them: `--no-private-home` shares the
+/// host's own toolchains and caches there.
+fn toolchains_apply(config: &config::Config) -> bool {
+    config.toolchains_enabled()
+        && !config.lockdown_enabled()
+        && (cfg!(target_os = "linux") || config.private_home_enabled())
+}
+
 /// Give a launch of a known API agent (one with a canonical API host in
 /// `command::default_egress_hosts`) filtered egress to those hosts whenever the
 /// user has not asserted a network posture (issue #156). Like the
@@ -704,6 +713,23 @@ fn toolchain_dest_already_mapped(config: &config::Config, spec: &str) -> bool {
         .chain(config.rw_maps.iter())
         .chain(config.overlay_maps.iter())
         .any(|entry| dest(entry) == target)
+}
+
+/// Whether a writable map or the project already holds `path`. On macOS a
+/// read-only map inside either one wins, so adding it would take the user's
+/// write access away.
+fn already_writable(
+    config: &config::Config,
+    project: &std::path::Path,
+    path: &str,
+) -> bool {
+    let resolve = sandbox::canonicalize_existing_prefix;
+    let path = resolve(std::path::Path::new(path));
+    path.starts_with(resolve(project))
+        || config
+            .rw_maps
+            .iter()
+            .any(|map| path.starts_with(resolve(&config::map_source(map))))
 }
 
 #[derive(Clone, Debug)]
@@ -862,10 +888,13 @@ pub(crate) fn finalize_launch_config_with_ssh(
              {name} will likely fail to start. Launch with --mise."
         ));
     }
-    if config.toolchains_enabled() && !config.lockdown_enabled() {
+    if toolchains_apply(&config) {
         let maps = sandbox::toolchain_maps();
         for spec in maps.ro {
-            if !toolchain_dest_already_mapped(&config, &spec) {
+            if !toolchain_dest_already_mapped(&config, &spec)
+                && !(cfg!(target_os = "macos")
+                    && already_writable(&config, project, &spec))
+            {
                 config.ro_maps.push(spec.into());
             }
         }
@@ -892,6 +921,10 @@ pub(crate) fn finalize_launch_config_with_ssh(
             config::load_env_files(&config.env_from_file, project)?;
         entries.extend(config.env_pass);
         config.env_pass = entries;
+    }
+    // After the env files, so that a cache location set in one is kept.
+    if cfg!(target_os = "macos") && toolchains_apply(&config) {
+        sandbox::cache_redirect::apply(&mut config, dry_run);
     }
     if config.agent_state_enabled() {
         let harnesses: Vec<String> = config
@@ -3080,6 +3113,19 @@ mod tests {
         assert!(internal_mode_inherits_quiet(false, true, true));
         assert!(!internal_mode_inherits_quiet(false, false, true));
         assert!(!internal_mode_inherits_quiet(true, true, false));
+    }
+
+    #[test]
+    fn writable_maps_and_the_project_cover_what_is_inside() {
+        let config = Config {
+            rw_maps: vec!["/nonexistent/u/.cargo".into()],
+            ..Config::default()
+        };
+        let project = std::path::Path::new("/nonexistent/project");
+        let writable = |path| crate::already_writable(&config, project, path);
+        assert!(writable("/nonexistent/u/.cargo/bin"));
+        assert!(writable("/nonexistent/project/.rustup"));
+        assert!(!writable("/nonexistent/u/.rustup"));
     }
 
     #[test]

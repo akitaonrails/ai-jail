@@ -69,6 +69,7 @@ mod seatbelt;
 mod seccomp;
 
 pub(crate) mod affinity;
+pub(crate) mod cache_redirect;
 pub(crate) mod rlimits;
 
 #[cfg(test)]
@@ -1821,25 +1822,50 @@ pub(crate) fn toolchain_cache_root() -> PathBuf {
 
 /// Build the toolchain cache maps for the tools present on this host.
 pub(crate) fn toolchain_maps() -> ToolchainMaps {
-    // Linux only (issue #148). The cache maps bind a jail-owned store at the
-    // tool's path with SOURCE != DESTINATION, which macOS seatbelt cannot
-    // express ("alternate map destinations are not supported"); emitting them on
-    // macOS broke every default launch in v2.5.0. The feature is documented as
-    // Linux-only, so return nothing elsewhere.
+    let home = home_dir();
+    let cargo_home = std::env::var_os("CARGO_HOME").map(PathBuf::from);
+    let rustup_home = std::env::var_os("RUSTUP_HOME").map(PathBuf::from);
+    // Cache maps are Linux only (issue #148). They bind a jail-owned store at
+    // the tool's path with SOURCE != DESTINATION, which macOS seatbelt cannot
+    // express ("alternate map destinations are not supported"); emitting them
+    // on macOS broke every default launch in v2.5.0. `cache_redirect` gives
+    // macOS its caches, so only the Rust binaries are mapped here.
     if !cfg!(target_os = "linux") {
         return ToolchainMaps {
-            ro: Vec::new(),
+            ro: rust_toolchain_dirs(&home, cargo_home, rustup_home, |p| {
+                p.is_absolute() && p.is_dir()
+            }),
             rw: Vec::new(),
         };
     }
     toolchain_maps_from(
-        &home_dir(),
+        &home,
         &toolchain_cache_root(),
-        std::env::var_os("CARGO_HOME").map(PathBuf::from),
-        std::env::var_os("RUSTUP_HOME").map(PathBuf::from),
+        cargo_home,
+        rustup_home,
         |p| p.is_dir(),
         |p| std::fs::create_dir_all(p),
     )
+}
+
+/// The host's Rust binaries: `CARGO_HOME/bin` and `RUSTUP_HOME`, where they
+/// exist. Both are mapped read-only.
+fn rust_toolchain_dirs(
+    home: &Path,
+    cargo_home: Option<PathBuf>,
+    rustup_home: Option<PathBuf>,
+    is_dir: impl Fn(&Path) -> bool,
+) -> Vec<String> {
+    [
+        cargo_home
+            .unwrap_or_else(|| home.join(".cargo"))
+            .join("bin"),
+        rustup_home.unwrap_or_else(|| home.join(".rustup")),
+    ]
+    .iter()
+    .filter(|dir| is_dir(dir))
+    .map(|dir| dir.to_string_lossy().into_owned())
+    .collect()
 }
 
 /// Inner, injectable implementation so the mapping logic is unit-testable
@@ -1852,7 +1878,6 @@ fn toolchain_maps_from(
     is_dir: impl Fn(&Path) -> bool,
     make_dir: impl Fn(&Path) -> std::io::Result<()>,
 ) -> ToolchainMaps {
-    let mut ro = Vec::new();
     let mut rw = Vec::new();
 
     // Rust (cargo/rustup). Read-only map the real toolchain binaries so
@@ -1865,16 +1890,9 @@ fn toolchain_maps_from(
     // cannot poison what the host's non-jailed builds compile from. `bin` stays
     // read-only because it is on the host PATH; `cargo install` to the global
     // bin is therefore unsupported in-jail (use `cargo install --root`).
-    let cargo = cargo_home.unwrap_or_else(|| home.join(".cargo"));
-    let rustup = rustup_home.unwrap_or_else(|| home.join(".rustup"));
-    let cargo_bin = cargo.join("bin");
-    let have_rust = is_dir(&cargo_bin);
-    if have_rust {
-        ro.push(cargo_bin.to_string_lossy().into_owned());
-    }
-    if is_dir(&rustup) {
-        ro.push(rustup.to_string_lossy().into_owned());
-    }
+    let cargo = cargo_home.clone().unwrap_or_else(|| home.join(".cargo"));
+    let ro = rust_toolchain_dirs(home, cargo_home, rustup_home, &is_dir);
+    let have_rust = is_dir(&cargo.join("bin"));
     if have_rust {
         for sub in ["registry", "git"] {
             let src = cache_root.join("cargo").join(sub);
@@ -3169,11 +3187,25 @@ mod tests {
 
     #[cfg(not(target_os = "linux"))]
     #[test]
-    fn toolchain_maps_empty_off_linux() {
+    fn toolchain_maps_have_no_alternate_destination_off_linux() {
         // Issue #148: the SOURCE:DEST cache maps are Linux-only; macOS seatbelt
-        // cannot express alternate destinations.
+        // cannot express alternate destinations. The Rust binaries map in
+        // place, so they are fine.
+        let _lock = ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir()
+            .join(format!("ai-jail-toolchain-maps-{}", std::process::id()));
+        let home = root.join("home");
+        std::fs::create_dir_all(home.join(".cargo/bin")).unwrap();
+        std::fs::create_dir_all(home.join(".npm")).unwrap();
+        let _home = EnvVarGuard::set("HOME", &home);
+        let _data = EnvVarGuard::remove("XDG_DATA_HOME");
+        let _cargo = EnvVarGuard::remove("CARGO_HOME");
+        // A relative location would map a directory of the project.
+        let _rustup = EnvVarGuard::set("RUSTUP_HOME", "src");
         let maps = toolchain_maps();
-        assert!(maps.ro.is_empty());
+        let bin = home.join(".cargo/bin").to_string_lossy().into_owned();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(maps.ro, vec![bin]);
         assert!(maps.rw.is_empty());
     }
 

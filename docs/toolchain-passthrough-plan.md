@@ -7,6 +7,8 @@ registries, gated on an unprivileged-netns probe with offline fallback (not the
 plain always-on variant sketched below); rust support also maps the toolchain
 binaries read-only so `cargo`/`rustc` resolve; credential passthrough
 (`--github`/`--aws`/`--kube`/`--gcloud`/`--docker-config`) was added opt-in.
+Part A reached macOS later, by environment variable as sketched under
+"macOS / seatbelt"; Maven and Gradle stay Linux only.
 Part B was subsequently implemented: the explicit `--docker` grant discovers
 reachable Docker and Podman Unix sockets, including rootless endpoints, and
 forwards the resolved endpoint to compatible clients. TCP and SSH daemon

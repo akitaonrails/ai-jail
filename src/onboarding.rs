@@ -1006,6 +1006,7 @@ fn secret_env_name(name: &str) -> bool {
 fn open_env_entry(entry: &str) -> bool {
     entry != "MISE_NOT_FOUND_AUTO_INSTALL=false"
         && !crate::ssh_restricted::is_runtime_env(entry)
+        && !crate::sandbox::cache_redirect::is_redirect_env(entry)
 }
 
 fn open_grant(kind: &str, harness: &str, saved: Option<bool>) -> GrantSpec {
@@ -3101,6 +3102,22 @@ pub(crate) fn render_effective_access_with_forge(
         names.sort();
         names.dedup();
         lines.push(format!("Environment names: {}", names.join(", ")));
+        let (cache_names, names): (Vec<_>, Vec<_>) =
+            names.into_iter().partition(|name| {
+                config
+                    .env_pass
+                    .iter()
+                    .filter(|entry| {
+                        let raw = entry
+                            .split_once('=')
+                            .map_or(entry.as_str(), |v| v.0);
+                        escape_control_bytes(raw) == *name
+                    })
+                    .all(|e| crate::sandbox::cache_redirect::is_redirect_env(e))
+            });
+        if !cache_names.is_empty() {
+            lines.push(format!("- [WARN] ALLOWED: generated variables {}; they point only to the jail-owned dependency cache, where package managers keep downloads instead of in the host cache", cache_names.join(", ")));
+        }
         for name in names {
             let restricted_ssh_runtime = matches!(
                 name.as_str(),
@@ -3362,6 +3379,48 @@ mod tests {
         assert!(env_line(&review, "GH_TOKEN").contains("[ERROR] OPEN: host"));
         // The gate agrees with the text even with no `github` grant.
         assert!(effective_has_open_authority(&config, &project).unwrap());
+    }
+
+    #[test]
+    fn dependency_cache_variables_are_allowed_only_for_the_store() {
+        let _lock = crate::test_utils::ENV_LOCK.lock().unwrap();
+        let _data = crate::test_utils::EnvVarGuard::set(
+            "XDG_DATA_HOME",
+            "/nonexistent/data",
+        );
+        let project = std::env::temp_dir();
+        let config = |value: &str| Config {
+            env_pass: vec![
+                format!("GOPATH={value}"),
+                "UV_CACHE_DIR=/nonexistent/data/ai-jail/cache/uv".into(),
+            ],
+            ..Config::default()
+        };
+        let store = config("/nonexistent/data/ai-jail/cache/go");
+        let review = review_of(&store, None);
+        let line = "- [WARN] ALLOWED: generated variables GOPATH, \
+                    UV_CACHE_DIR; they point only to the jail-owned \
+                    dependency cache, where package managers keep downloads \
+                    instead of in the host cache";
+        assert!(review.lines().any(|l| l == line), "{review}");
+        assert!(!review.contains("host environment variable"));
+
+        // A name the review has to escape is still listed as open.
+        let mut odd = store.clone();
+        odd.env_pass.push("API\u{200b}_TOKEN=secret".into());
+        let review = review_of(&odd, None);
+        assert!(
+            review.contains("[ERROR] OPEN: host environment"),
+            "{review}"
+        );
+        assert!(!effective_has_open_authority(&store, &project).unwrap());
+
+        let elsewhere = config("/elsewhere/go");
+        assert!(
+            env_line(&review_of(&elsewhere, None), "GOPATH")
+                .contains("[ERROR] OPEN: host environment")
+        );
+        assert!(effective_has_open_authority(&elsewhere, &project).unwrap());
     }
 
     #[test]

@@ -170,7 +170,7 @@ OPTIONS:
     --no-mise / --mise             Disable/enable mise integration
     --no-toolchains / --toolchains Disable/enable dev-toolchain cache
                                    persistence (rust/cargo, go, node, …;
-                                   default: on; Linux)
+                                   default: on)
     --ssh / --no-ssh               OPEN: share ~/.ssh + ambient SSH agent (default: off)
                                      Use `configure` for selected-key SSH
     --pictures / --no-pictures     Share ~/Pictures read-only (default: off)

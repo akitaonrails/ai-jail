@@ -272,6 +272,12 @@ fn apply_child_env(
             *path = joined_path.to_string_lossy().into_owned();
         }
     }
+    if let Some(bin) = super::cache_redirect::host_cargo_bin(config)
+        && let Some((_, path)) = env.iter_mut().find(|(key, _)| key == "PATH")
+        && !std::env::split_paths(OsStr::new(path)).any(|dir| dir == bin)
+    {
+        path.push_str(&format!(":{}", bin.display()));
+    }
     for (key, value) in env {
         cmd.env(key, value);
     }
@@ -633,6 +639,7 @@ fn generate_launch_profile(
         is_claude,
     );
     push_docker_section(&mut profile, docker_socket.as_deref());
+    push_cargo_store_write_denies(&mut profile, config);
     // These must follow all write grants, including the optional Docker socket
     // rule emitted above, because SBPL uses last-match-wins semantics.
     push_git_metadata_write_denies(&mut profile, config, project_dir, lockdown);
@@ -1749,6 +1756,30 @@ fn push_devin_installation_write_denies(
         push_write_deny_literal(profile, node);
     }
     profile.push('\n');
+}
+
+/// Keep the jail-owned Cargo home to downloads. Cargo applies the config it
+/// finds there to every build and looks for subcommands in its `bin`, so
+/// either would carry over from one project's jail to the next. On Linux
+/// both are discarded with the private home.
+fn push_cargo_store_write_denies(profile: &mut String, config: &Config) {
+    if config.lockdown_enabled() {
+        return;
+    }
+    let Some(cargo) = super::cache_redirect::cargo_store(config) else {
+        return;
+    };
+    profile.push_str("; Jail-owned Cargo home: only downloads persist\n");
+    // The first two stop a rename that swaps in another Cargo home.
+    push_write_deny_literal(profile, &super::toolchain_cache_root());
+    push_write_deny_literal(profile, &cargo);
+    for name in ["config", "config.toml", "credentials", "credentials.toml"] {
+        push_write_deny_literal(profile, &cargo.join(name));
+    }
+    profile.push_str(&format!(
+        "(deny file-write* (subpath \"{}\"))\n\n",
+        sbpl_path(&cargo.join("bin"))
+    ));
 }
 
 fn docker_active(config: &Config, lockdown: bool) -> bool {
@@ -4882,6 +4913,46 @@ mod tests {
         let output = dry_run(&config, &project, false, None).unwrap();
         assert!(output.contains("sandbox-exec"));
         assert!(output.contains("SBPL profile"));
+    }
+
+    #[test]
+    fn cargo_store_denies_follow_the_store_grant() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _data = EnvVarGuard::set("XDG_DATA_HOME", "/nonexistent/data");
+        let store = PathBuf::from("/nonexistent/data/ai-jail/cache");
+        let project = PathBuf::from("/tmp/test-project");
+        let config = Config {
+            env_pass: vec![format!("CARGO_HOME={}/cargo", store.display())],
+            rw_maps: vec![store.clone()],
+            ..Config::default()
+        };
+        let profile = generate_sbpl_profile(&config, &project);
+        let grant = profile
+            .find(&format!(
+                "(allow file-write* (subpath \"{}\"))",
+                store.display()
+            ))
+            .expect("store write grant");
+        for rule in [
+            format!("(literal \"{}\")", store.display()),
+            format!("(literal \"{}/cargo\")", store.display()),
+            format!("(literal \"{}/cargo/config.toml\")", store.display()),
+            format!("(literal \"{}/cargo/credentials\")", store.display()),
+            format!("(subpath \"{}/cargo/bin\")", store.display()),
+        ] {
+            let deny = profile
+                .find(&format!("(deny file-write* {rule})"))
+                .unwrap_or_else(|| panic!("missing deny for {rule}"));
+            assert!(deny > grant, "{rule} must follow the grant");
+        }
+
+        // No variable points at the store, so the rules are left out.
+        let config = Config {
+            env_pass: vec!["CARGO_HOME=/nonexistent/cargo".into()],
+            ..config
+        };
+        let profile = generate_sbpl_profile(&config, &project);
+        assert!(!profile.contains("Jail-owned Cargo home"));
     }
 
     #[test]

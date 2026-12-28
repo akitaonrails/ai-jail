@@ -56,8 +56,10 @@
 # kvm = false
 # host_shm = false
 # systemd_user = false
-# no_toolchains = false
 # no_mise = false
+
+# Dependency caches.
+# no_toolchains = false
 
 # macOS compatibility grants
 # macos_host_ipc = false
