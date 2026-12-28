@@ -154,7 +154,11 @@ target moves, disappears, or changes identity. The filesystem id is what keeps
 a grant valid across a reboot on filesystems whose `st_dev` is an anonymous
 device allocated at mount time, such as btrfs subvolumes, tmpfs and overlay
 mounts; a profile saved before that field existed is checked by the older
-device-and-inode pair until it is configured once more.
+device-and-inode pair until it is configured once more. On macOS, new APFS
+grants record the volume UUID alongside the inode because both `st_dev` and
+the `statfs(2)` filesystem id can change across reboots. If an older macOS
+grant is refused after a reboot, run `ai-jail configure HARNESS` and reapprove
+the directory to record its APFS volume UUID.
 
 Repository `.ai-jail` and `~/.ai-jail` are legacy inputs. A writable launch
 copies a safe global file into the trusted store. It projects a repository file

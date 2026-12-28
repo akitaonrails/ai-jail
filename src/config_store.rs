@@ -92,11 +92,12 @@ pub(crate) struct DirectoryGrantIdentity {
     pub(crate) writable: bool,
     pub(crate) dev: u64,
     pub(crate) ino: u64,
-    /// `statfs(2)` filesystem id, stable across remounts, as its two kernel
-    /// words (TOML integers are signed). Absent in profiles saved before
-    /// this field existed.
+    /// `statfs(2)` filesystem id as its two signed kernel words. Used
+    /// across remounts only for anonymous Linux devices.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) fsid: Option<[i32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) volume_uuid: Option<[u8; 16]>,
     pub(crate) open_scope: bool,
 }
 
@@ -1635,12 +1636,18 @@ pub(crate) fn capture_directory_grants(
             reject_onboarding_credential_path(&path)?;
             let open_scope = onboarding_path_is_broad(&path, project);
             let fsid = filesystem_id(&path);
+            #[cfg(target_os = "macos")]
+            let volume_uuid = apfs_volume_uuid(&path, &metadata);
             identities.push(DirectoryGrantIdentity {
                 path,
                 writable,
                 dev: metadata.dev(),
                 ino: metadata.ino(),
                 fsid,
+                #[cfg(target_os = "macos")]
+                volume_uuid,
+                #[cfg(not(target_os = "macos"))]
+                volume_uuid: None,
                 open_scope,
             });
         }
@@ -1724,33 +1731,93 @@ fn is_anonymous_device(dev: u64) -> bool {
     ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff) == 0
 }
 
-/// Device numbers are stable on the other platforms ai-jail supports, where
-/// anonymous devices are a Linux concept.
-#[cfg(not(target_os = "linux"))]
-fn is_anonymous_device(_dev: u64) -> bool {
-    false
+#[cfg(target_os = "macos")]
+fn apfs_volume_uuid(path: &Path, metadata: &fs::Metadata) -> Option<[u8; 16]> {
+    use nix::libc;
+    use nix::sys::statfs::fstatfs;
+
+    let directory = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_EVTONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+        .ok()?;
+    let opened = directory.metadata().ok()?;
+    if opened.dev() != metadata.dev()
+        || opened.ino() != metadata.ino()
+        || fstatfs(&directory).ok()?.filesystem_type_name() != "apfs"
+    {
+        return None;
+    }
+
+    #[repr(C)]
+    struct VolumeAttributes {
+        length: u32,
+        uuid: [u8; 16],
+    }
+
+    let mut request = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: 0,
+        volattr: libc::ATTR_VOL_INFO | libc::ATTR_VOL_UUID,
+        dirattr: 0,
+        fileattr: 0,
+        forkattr: 0,
+    };
+    let mut attributes = VolumeAttributes {
+        length: 0,
+        uuid: [0; 16],
+    };
+    let size = std::mem::size_of::<VolumeAttributes>();
+    // SAFETY: The live fd and initialized attrlist are valid for this call.
+    // The Darwin attribute buffer is a length word followed by the requested
+    // UUID. The kernel may write at most `size` bytes.
+    let result = unsafe {
+        libc::fgetattrlist(
+            directory.as_raw_fd(),
+            (&mut request as *mut libc::attrlist).cast(),
+            (&mut attributes as *mut VolumeAttributes).cast(),
+            size,
+            0,
+        )
+    };
+    (result == 0
+        && attributes.length as usize == size
+        && attributes.uuid != [0; 16])
+        .then_some(attributes.uuid)
 }
 
-/// Whether a freshly captured grant still names the approved directory.
-///
-/// The inode and the grant's own fields must match, and either the device is
-/// unchanged or both sides are anonymous devices of the same filesystem
-/// (see [`filesystem_id`]). A profile saved before filesystem ids existed
-/// only has `dev`, so it keeps the strict check until it is configured once
-/// more.
+/// Require the same inode and grant scope, with a filesystem identity that
+/// matches the evidence recorded at approval.
 fn same_directory_grant(
     expected: &DirectoryGrantIdentity,
     saved: &DirectoryGrantIdentity,
 ) -> bool {
-    expected.path == saved.path
-        && expected.writable == saved.writable
-        && expected.open_scope == saved.open_scope
-        && expected.ino == saved.ino
-        && (expected.dev == saved.dev
-            || (expected.fsid.is_some()
-                && expected.fsid == saved.fsid
-                && is_anonymous_device(expected.dev)
-                && is_anonymous_device(saved.dev)))
+    if expected.path != saved.path
+        || expected.writable != saved.writable
+        || expected.open_scope != saved.open_scope
+        || expected.ino != saved.ino
+    {
+        return false;
+    }
+
+    #[cfg(target_os = "macos")]
+    if let Some(uuid) = saved.volume_uuid {
+        // APFS device numbers and statfs ids can both change on reboot.
+        // A UUID-backed grant must still match when the device number is reused.
+        return expected.volume_uuid == Some(uuid);
+    }
+
+    #[cfg(target_os = "linux")]
+    if expected.fsid.is_some()
+        && expected.fsid == saved.fsid
+        && is_anonymous_device(expected.dev)
+        && is_anonymous_device(saved.dev)
+    {
+        return true;
+    }
+
+    expected.dev == saved.dev
 }
 
 fn onboarding_path_is_broad(path: &Path, project: &Path) -> bool {
@@ -3846,6 +3913,7 @@ mod tests {
             dev,
             ino,
             fsid,
+            volume_uuid: None,
             open_scope: false,
         }
     }
@@ -3928,6 +3996,48 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn apfs_grants_survive_device_renumbering() {
+        let grant = canonical_temp_dir()
+            .join(format!("ai-jail-grant-uuid-{}", std::process::id()));
+        fs::create_dir(&grant).unwrap();
+        let config = Config {
+            ro_maps: vec![grant.clone()],
+            ..Config::default()
+        };
+        let captured = capture_directory_grants(&config, &grant).unwrap();
+        fs::remove_dir(&grant).unwrap();
+
+        let current = &captured[0];
+        let uuid = current.volume_uuid.expect("APFS temp volume UUID");
+        let mut saved = current.clone();
+        saved.dev ^= 1;
+        saved.fsid = None;
+        let serialized = toml::to_string(&saved).unwrap();
+        let saved: DirectoryGrantIdentity =
+            toml::from_str(&serialized).unwrap();
+        assert!(same_directory_grant(current, &saved));
+        let mut different_inode = saved;
+        different_inode.ino ^= 1;
+        assert!(!same_directory_grant(current, &different_inode));
+
+        let mut different_volume = current.clone();
+        let mut other_uuid = uuid;
+        other_uuid[0] ^= 1;
+        different_volume.volume_uuid = Some(other_uuid);
+        assert!(!same_directory_grant(current, &different_volume));
+
+        let mut legacy = current.clone();
+        legacy.volume_uuid = None;
+        let legacy: DirectoryGrantIdentity =
+            toml::from_str(&toml::to_string(&legacy).unwrap()).unwrap();
+        assert!(same_directory_grant(current, &legacy));
+        let mut renumbered = legacy;
+        renumbered.dev ^= 1;
+        assert!(!same_directory_grant(current, &renumbered));
+    }
+
     #[test]
     fn a_filesystem_id_with_the_high_bit_set_round_trips() {
         // tmpfs and overlayfs can hand out a filesystem id whose words do
@@ -3939,6 +4049,7 @@ mod tests {
             dev: 58,
             ino: 80404862,
             fsid: Some([i32::MIN, -1]),
+            volume_uuid: None,
             open_scope: false,
         };
         let doc = ProjectPolicyDocument {
