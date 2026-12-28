@@ -2524,6 +2524,12 @@ mod tests {
         let err = validate_allowlist(&entries(&["*.example.com"])).unwrap_err();
         assert!(err.contains("'*.' is not needed"), "{err}");
         assert!(err.contains("parent host"), "{err}");
+        // Mixing does not smuggle the entry past validation, in either list.
+        // The private-host list matters more: a wildcard there would let any
+        // name resolve to an internal address, which is the guard this whole
+        // path exists for.
+        assert!(validate_allowlist(&entries(&["*", "example.com"])).is_err());
+        assert!(validate_allowlist(&entries(&["example.com", "*:22"])).is_err());
         // Nothing legitimate is caught by the guard.
         assert!(
             validate_allowlist(&entries(&[
