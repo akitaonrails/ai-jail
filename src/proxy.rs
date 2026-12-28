@@ -1248,6 +1248,24 @@ pub(crate) fn split_allow_entry(
 ) -> Result<(&str, Option<u16>), String> {
     let refuse =
         |why: &str| Err(format!("invalid allowlist entry {entry:?}: {why}"));
+    // `*` is a glob in `--mask` and `--deny-path`, so writing it here reads
+    // as "any host". This list matches names literally, so the entry would
+    // parse, launch, and then match only a host called `*`: a dead box with
+    // no error anywhere. Refuse it and name both ways to get what it looks
+    // like it means. `example.com` already covers its own subdomains, which
+    // is what `*.example.com` is reaching for.
+    if entry == "*" || entry.starts_with("*:") {
+        return refuse(
+            "a wildcard is not a host here: name each host, or use --network for \
+             unrestricted egress",
+        );
+    }
+    if entry.starts_with("*.") {
+        return refuse(
+            "'*.' is not needed: an entry already matches its subdomains, so write \
+             the parent host",
+        );
+    }
     let parse_port = |text: &str| match text.parse::<u16>() {
         Ok(0) | Err(_) => None,
         Ok(port) => Some(port),
@@ -2491,6 +2509,31 @@ mod tests {
             validate_allowlist(&entries(&["github.com", "github.com:2a"]))
                 .unwrap_err();
         assert!(err.contains("github.com:2a"), "{err}");
+    }
+
+    #[test]
+    fn a_wildcard_allow_entry_is_refused_instead_of_matching_nothing() {
+        for entry in ["*", "*:443", "*:22"] {
+            let err = validate_allowlist(&entries(&[entry])).unwrap_err();
+            assert!(err.contains("wildcard"), "{entry}: {err}");
+            // The message has to name the way to get what the user meant.
+            assert!(err.contains("--network"), "{entry}: {err}");
+        }
+        // A subdomain wildcard is redundant rather than fatal, and the
+        // message says what to write instead.
+        let err = validate_allowlist(&entries(&["*.example.com"])).unwrap_err();
+        assert!(err.contains("'*.' is not needed"), "{err}");
+        assert!(err.contains("parent host"), "{err}");
+        // Nothing legitimate is caught by the guard.
+        assert!(
+            validate_allowlist(&entries(&[
+                "example.com",
+                "example.com:22",
+                "93.184.216.34",
+                "[2606:4700::1111]:443",
+            ]))
+            .is_ok()
+        );
     }
 
     #[test]
