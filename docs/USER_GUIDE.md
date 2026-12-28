@@ -153,6 +153,13 @@ present. Your WSL2 GPU driver and userspace libraries must already work in
 the distribution. Use `--no-gpu` or set `no_gpu = true` to disable
 passthrough. `--lockdown` disables it too.
 
+`Dependency tools and download hosts` opens the listed hosts only on Linux. On
+macOS it covers the tools and their caches: ai-jail points each package manager
+at the jail-owned cache with its own variable, such as `GOPATH` or
+`npm_config_cache`. Downloading needs a separate network choice there, also
+with `--toolchains`. Use `--no-toolchains` or set `no_toolchains = true` to turn
+it off. See [Dev toolchains](../README.md#dev-toolchains) for the tools covered.
+
 Every configurable detail also includes `Use when`, with a concrete example of
 why the authority may be needed. For example, Wayland display access is useful
 when GUI applications must open so the harness can run, instrument, or debug

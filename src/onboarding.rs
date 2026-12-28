@@ -3029,6 +3029,13 @@ pub(crate) fn render_effective_access_with_forge(
             lines.push(format!("- {category}: {label} {}; mapped tree access; exact encoded source/destination; readable data can leave through allowed network access", safe_path(&displayed_path)?));
         }
     }
+    let caches = crate::sandbox::cache_redirect::writable_paths(config)
+        .iter()
+        .map(|path| safe_path(path))
+        .collect::<Result<Vec<_>, _>>()?;
+    if !caches.is_empty() {
+        lines.push(format!("- [WARN] ALLOWED: jail-owned dependency caches {}; read and write; downloads are kept for later jails; readable data can leave through allowed network access", caches.join(", ")));
+    }
     if !config.allow_hosts.is_empty() {
         lines.push(format!("- [WARN] ALLOWED: public hosts {}; filtered TCP connections; named hosts and subdomains with private/loopback resolution blocked; services can receive readable jail data", config.allow_hosts.iter().map(|v| escape_control_bytes(v)).collect::<Vec<_>>().join(", ")));
     }
@@ -3404,6 +3411,16 @@ mod tests {
                     instead of in the host cache";
         assert!(review.lines().any(|l| l == line), "{review}");
         assert!(!review.contains("host environment variable"));
+        // Linux shows its caches as maps.
+        assert_eq!(
+            review.contains(
+                "- [WARN] ALLOWED: jail-owned dependency caches \
+                 /nonexistent/data/ai-jail/cache/go/pkg, \
+                 /nonexistent/data/ai-jail/cache/uv; read and write;"
+            ),
+            cfg!(target_os = "macos"),
+            "{review}"
+        );
 
         // A name the review has to escape is still listed as open.
         let mut odd = store.clone();

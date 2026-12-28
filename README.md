@@ -211,7 +211,7 @@ ai-jail devin --permission-mode dangerous
   on the host, or use `--no-agent-state` for a jail with its own login.
 - **Approved dev toolchains (`--toolchains`):** persistent, jail-owned dependency
   caches (cargo/npm/go/maven/...), the Rust toolchain mapped read-only,
-  and, when the network posture is otherwise unset, filtered egress to
+  and, on Linux when the network posture is otherwise unset, filtered egress to
   package registries so a fresh `npm install`/`cargo build`/`go get` works.
   First-time interactive onboarding preselects this as part of `For
 developers`. See [Dev toolchains](#dev-toolchains).
@@ -605,8 +605,13 @@ home ai-jail sets the variable each tool reads instead: `CARGO_HOME`, `GOPATH`,
 `GOCACHE`, `npm_config_cache`, `PNPM_HOME`, `YARN_GLOBAL_FOLDER` (Yarn 2+),
 `BUN_INSTALL_CACHE_DIR`, `PIP_CACHE_DIR`, `UV_CACHE_DIR`, and `DENO_DIR`.
 
-- `~/.cargo/bin` and `~/.rustup` are read-only, as on Linux. Cargo's config,
-  credentials, and `bin` cannot be written in the store either.
+- `~/.cargo/bin` and `~/.rustup` are read-only, as on Linux.
+- In the store, a tool can write only where it keeps its downloads. Cargo's
+  config and credentials are not writable there, nor are the directories for
+  installed programs: use `cargo install --root`, or set `GOBIN` for
+  `go install`.
+- The network stays as it was: without `--network` or `--allow-host`, nothing
+  can be downloaded.
 - Cargo reads credentials only from the store, so mapping
   `~/.cargo/credentials.toml` has no effect. A mapped `~/.cargo/config.toml`
   still applies to projects under your home directory. To use the host's

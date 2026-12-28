@@ -1820,6 +1820,17 @@ pub(crate) fn toolchain_cache_root() -> PathBuf {
         .join("ai-jail/cache")
 }
 
+/// Whether this launch gets toolchain binaries and dependency caches. On
+/// macOS only the private home needs them: `--no-private-home` shares the
+/// host's own toolchains and caches there. A browser needs neither.
+pub(crate) fn toolchains_apply(config: &Config) -> bool {
+    config.toolchains_enabled()
+        && !config.lockdown_enabled()
+        && (cfg!(target_os = "linux")
+            || (config.private_home_enabled()
+                && config.browser_profile().is_none()))
+}
+
 /// Build the toolchain cache maps for the tools present on this host.
 pub(crate) fn toolchain_maps() -> ToolchainMaps {
     let home = home_dir();

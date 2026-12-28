@@ -557,6 +557,7 @@ fn generate_launch_profile(
         .collect();
     let writable_paths = macos_writable_paths(project_dir, config, lockdown);
     let atomic_paths = macos_atomic_write_paths(config);
+    let cache_paths = super::cache_redirect::writable_paths(config);
     let resolved_read_paths = macos_read_paths(config, project_dir);
     crate::config_store::validate_resolved_exposures(
         writable_paths
@@ -620,6 +621,8 @@ fn generate_launch_profile(
     push_network_section(&mut profile, config, proxy_port);
     push_codex_control_socket_section(&mut profile, config);
     push_ssh_section(&mut profile, config, ssh_agent.as_deref());
+    // Before the file sections, so that their denies win.
+    push_dependency_cache_section(&mut profile, &cache_paths);
     let is_claude = config.has_harness("claude");
     push_file_read_section(
         &mut profile,
@@ -639,7 +642,6 @@ fn generate_launch_profile(
         is_claude,
     );
     push_docker_section(&mut profile, docker_socket.as_deref());
-    push_cargo_store_write_denies(&mut profile, config);
     // These must follow all write grants, including the optional Docker socket
     // rule emitted above, because SBPL uses last-match-wins semantics.
     push_git_metadata_write_denies(&mut profile, config, project_dir, lockdown);
@@ -1494,6 +1496,28 @@ fn push_file_read_section(
     profile.push('\n');
 }
 
+/// The jail-owned dependency caches. Unlike a map, these paths are not
+/// resolved, here or to validate them: a link that a jail left in the store
+/// grants nothing and refuses nothing.
+fn push_dependency_cache_section(profile: &mut String, paths: &[PathBuf]) {
+    if paths.is_empty() {
+        return;
+    }
+    profile.push_str("; Jail-owned dependency caches\n");
+    for path in paths {
+        let path = path.to_string_lossy();
+        let filter = match path.strip_suffix('*') {
+            Some(prefix) => {
+                sbpl_regex(&format!("^{}[^/]+(/|$)", sbpl_regex_escape(prefix)))
+            }
+            None => format!("(subpath \"{}\")", sbpl_escape(&path)),
+        };
+        profile.push_str(&format!("(allow file-read* file-write* {filter})\n"));
+    }
+    push_ancestor_metadata_rules(profile, paths);
+    profile.push('\n');
+}
+
 fn push_file_write_section(
     profile: &mut String,
     lockdown: bool,
@@ -1756,30 +1780,6 @@ fn push_devin_installation_write_denies(
         push_write_deny_literal(profile, node);
     }
     profile.push('\n');
-}
-
-/// Keep the jail-owned Cargo home to downloads. Cargo applies the config it
-/// finds there to every build and looks for subcommands in its `bin`, so
-/// either would carry over from one project's jail to the next. On Linux
-/// both are discarded with the private home.
-fn push_cargo_store_write_denies(profile: &mut String, config: &Config) {
-    if config.lockdown_enabled() {
-        return;
-    }
-    let Some(cargo) = super::cache_redirect::cargo_store(config) else {
-        return;
-    };
-    profile.push_str("; Jail-owned Cargo home: only downloads persist\n");
-    // The first two stop a rename that swaps in another Cargo home.
-    push_write_deny_literal(profile, &super::toolchain_cache_root());
-    push_write_deny_literal(profile, &cargo);
-    for name in ["config", "config.toml", "credentials", "credentials.toml"] {
-        push_write_deny_literal(profile, &cargo.join(name));
-    }
-    profile.push_str(&format!(
-        "(deny file-write* (subpath \"{}\"))\n\n",
-        sbpl_path(&cargo.join("bin"))
-    ));
 }
 
 fn docker_active(config: &Config, lockdown: bool) -> bool {
@@ -4916,43 +4916,77 @@ mod tests {
     }
 
     #[test]
-    fn cargo_store_denies_follow_the_store_grant() {
+    fn dependency_cache_grants_name_only_the_downloads() {
         let _lock = ENV_LOCK.lock().unwrap();
         let _data = EnvVarGuard::set("XDG_DATA_HOME", "/nonexistent/data");
-        let store = PathBuf::from("/nonexistent/data/ai-jail/cache");
+        let store = "/nonexistent/data/ai-jail/cache";
         let project = PathBuf::from("/tmp/test-project");
         let config = Config {
-            env_pass: vec![format!("CARGO_HOME={}/cargo", store.display())],
-            rw_maps: vec![store.clone()],
+            env_pass: vec![
+                format!("CARGO_HOME={store}/cargo"),
+                format!("npm_config_cache={store}/npm"),
+                format!("PNPM_HOME={store}/pnpm"),
+                "GOPATH=/elsewhere".into(),
+            ],
             ..Config::default()
         };
-        let profile = generate_sbpl_profile(&config, &project);
-        let grant = profile
-            .find(&format!(
-                "(allow file-write* (subpath \"{}\"))",
-                store.display()
-            ))
-            .expect("store write grant");
-        for rule in [
-            format!("(literal \"{}\")", store.display()),
-            format!("(literal \"{}/cargo\")", store.display()),
-            format!("(literal \"{}/cargo/config.toml\")", store.display()),
-            format!("(literal \"{}/cargo/credentials\")", store.display()),
-            format!("(subpath \"{}/cargo/bin\")", store.display()),
-        ] {
-            let deny = profile
-                .find(&format!("(deny file-write* {rule})"))
-                .unwrap_or_else(|| panic!("missing deny for {rule}"));
-            assert!(deny > grant, "{rule} must follow the grant");
+        let writes = |config: &Config| -> Vec<String> {
+            generate_sbpl_profile(config, &project)
+                .lines()
+                .filter(|l| l.starts_with("(allow") && l.contains("write"))
+                .filter_map(|l| Some(l.split_once(store)?.1.to_string()))
+                .collect()
+        };
+        assert_eq!(
+            writes(&config),
+            [
+                "/cargo/registry\"))",
+                "/cargo/git\"))",
+                "/cargo/.package-cache\"))",
+                "/cargo/.package-cache-mutate\"))",
+                "/npm\"))",
+                "/pnpm/store\"))",
+                "/pnpm/.tools\"))",
+                "/pnpm/_tmp_[^/]+(/|$)\"))",
+            ]
+        );
+
+        // The user's deny comes later, so it wins.
+        let denied = Config {
+            deny_paths: vec![format!("{store}/npm").into()],
+            ..config.clone()
+        };
+        let profile = generate_sbpl_profile(&denied, &project);
+        let npm = format!("(subpath \"{store}/npm\"))");
+        for access in ["file-read*", "file-write*"] {
+            assert!(
+                profile.find(&format!("(deny {access} {npm}"))
+                    > profile
+                        .find(&format!("(allow file-read* file-write* {npm}")),
+                "{access}"
+            );
         }
 
-        // No variable points at the store, so the rules are left out.
-        let config = Config {
-            env_pass: vec!["CARGO_HOME=/nonexistent/cargo".into()],
-            ..config
-        };
-        let profile = generate_sbpl_profile(&config, &project);
-        assert!(!profile.contains("Jail-owned Cargo home"));
+        for off in [
+            Config {
+                no_toolchains: Some(true),
+                ..config.clone()
+            },
+            Config {
+                lockdown: Some(true),
+                ..config.clone()
+            },
+            Config {
+                private_home: Some(false),
+                ..config.clone()
+            },
+            Config {
+                browser_profile: Some("hard".into()),
+                ..config
+            },
+        ] {
+            assert!(writes(&off).is_empty(), "{off:?}");
+        }
     }
 
     #[test]

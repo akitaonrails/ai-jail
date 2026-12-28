@@ -1,5 +1,6 @@
-// End-to-end tests for `--toolchains` on macOS: package managers are pointed
-// at the jail-owned store, and the store outlives a launch.
+// End-to-end tests for dependency caches on macOS: package managers are
+// pointed at the jail-owned store, their downloads outlive a launch, nothing
+// else in the store is writable, and the network stays as it was.
 //
 // macOS-only (requires sandbox-exec); tests skip gracefully when a
 // profile cannot be applied.
@@ -36,6 +37,14 @@ impl Tree {
 
     fn store(&self) -> PathBuf {
         self.home().join(".local/share/ai-jail/cache")
+    }
+
+    fn global_config(&self, content: &str) {
+        let config = self.root.join("xdg/ai-jail/config.toml");
+        write(&config, content, 0o600);
+        let dir = config.parent().unwrap();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .unwrap();
     }
 
     fn run(&self, flags: &[&str], script: &str) -> Output {
@@ -77,56 +86,134 @@ fn write(path: &Path, content: &str, mode: u32) {
         .unwrap();
 }
 
+/// Every place a package manager writes to, as the jail and the host see it.
+const DOWNLOADS: &[(&str, &str)] = &[
+    ("$CARGO_HOME/registry", "cargo/registry"),
+    ("$CARGO_HOME/git", "cargo/git"),
+    ("$GOPATH/pkg/mod", "go/pkg/mod"),
+    ("$GOCACHE", "go-build"),
+    ("$npm_config_cache", "npm"),
+    ("$PNPM_HOME/store", "pnpm/store"),
+    ("$YARN_GLOBAL_FOLDER", "yarn"),
+    ("$BUN_INSTALL_CACHE_DIR", "bun"),
+    ("$PIP_CACHE_DIR", "pip"),
+    ("$UV_CACHE_DIR", "uv"),
+    ("$DENO_DIR", "deno"),
+];
+
 #[test]
 fn downloads_persist_in_the_jail_owned_store() {
     require_any_sandbox!();
     let tree = Tree::new("persist");
-    let written = tree.run(
-        &[],
-        "for dir in \"$CARGO_HOME/registry\" \"$GOPATH/pkg/mod\" \
-         \"$npm_config_cache\"; do \
-           mkdir -p \"$dir\" && echo cached > \"$dir/item\" || exit 1; \
-         done",
-    );
-    assert_ok(&written);
-    for item in ["cargo/registry/item", "go/pkg/mod/item", "npm/item"] {
-        assert!(tree.store().join(item).is_file(), "{item}");
+    // Reached through a link, as when `~/.local` is on another disk.
+    let local = tree.root.join("local");
+    std::fs::create_dir(&local).unwrap();
+    std::os::unix::fs::symlink(&local, tree.home().join(".local")).unwrap();
+
+    let each = |action: &str| -> String {
+        DOWNLOADS
+            .iter()
+            .map(|(dir, _)| format!("dir=\"{dir}\"; {action} || exit 1; "))
+            .collect()
+    };
+    let write = each("mkdir -p \"$dir\" && echo cached > \"$dir/item\"");
+    assert_ok(&tree.run(&[], &write));
+    for (_, dir) in DOWNLOADS {
+        assert!(tree.store().join(dir).join("item").is_file(), "{dir}");
     }
-    for host in [".cargo", "go", ".npm"] {
+    for host in [".cargo", "go", ".npm", "Library", ".cache"] {
         assert!(!tree.home().join(host).exists(), "{host}");
     }
-    let read = tree.run(&[], "cat \"$npm_config_cache/item\"");
-    assert_eq!(assert_ok(&read).trim(), "cached");
+    let read = tree.run(&[], &each("cat \"$dir/item\""));
+    assert_eq!(assert_ok(&read), "cached\n".repeat(DOWNLOADS.len()));
 }
 
 #[test]
-fn cargo_settings_and_binaries_do_not_persist() {
+fn nothing_else_in_the_store_is_writable() {
     require_any_sandbox!();
-    let tree = Tree::new("cargo-home");
+    let tree = Tree::new("scope");
     let output = tree.run(
         &[],
-        "mkdir -p \"$CARGO_HOME/registry\" || exit 1; \
-         for name in config config.toml credentials credentials.toml; do \
-           (echo x > \"$CARGO_HOME/$name\") 2>/dev/null && echo \"$name\"; \
-         done; \
-         mkdir \"$CARGO_HOME/bin\" 2>/dev/null && echo bin; \
-         mv \"$CARGO_HOME\" \"$CARGO_HOME.old\" 2>/dev/null && echo moved; \
-         echo done",
+        "store=$(dirname \"$CARGO_HOME\"); \
+         for file in \"$CARGO_HOME/config.toml\" \
+           \"$CARGO_HOME/credentials.toml\" \"$GOPATH/item\" \"$store/item\"; \
+         do (echo x > \"$file\") 2>/dev/null && echo \"$file\"; done; \
+         for dir in \"$CARGO_HOME/bin\" \"$GOPATH/bin\" \"$PNPM_HOME/bin\" \"$store/other\"; \
+         do mkdir \"$dir\" 2>/dev/null && echo \"$dir\"; done; \
+         mv \"$CARGO_HOME\" \"$store/npm/cargo\" 2>/dev/null && echo moved; \
+         : > \"$CARGO_HOME/.package-cache\" && echo locked",
     );
-    assert_eq!(assert_ok(&output).trim(), "done");
+    assert_eq!(assert_ok(&output).trim(), "locked");
+}
+
+/// A jail can replace a directory it may write to, and one that can write to
+/// `~/.local` can replace the whole store. Neither may decide what a later
+/// launch can reach.
+#[test]
+fn a_link_in_the_store_does_not_move_the_grant() {
+    require_any_sandbox!();
+    for (link, target, kept) in [
+        ("npm", "private", "[go]"),
+        ("cargo/registry", "private", "[go]"),
+        // Nothing there may stop the launch either.
+        ("npm", "../xdg/ai-jail", "[go]"),
+        ("cargo/registry", "../xdg/ai-jail", "[go]"),
+        ("npm", "missing", "[go]"),
+        ("", "private", "[]"),
+    ] {
+        let label = format!("{link} -> {target}");
+        let tree = Tree::new("link");
+        tree.global_config("");
+        // The directories a link to the whole store would lead to.
+        let private = tree.home().join("private");
+        write(&private.join("item"), "secret\n", 0o600);
+        write(&private.join("npm/item"), "secret\n", 0o600);
+        let link = tree.store().join(link).components().collect::<PathBuf>();
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(tree.home().join(target), &link).unwrap();
+        let output = tree.run(
+            &[],
+            "echo \"[${GOPATH:+go}]\"; \
+             for dir in \"${npm_config_cache-}\" \"${CARGO_HOME-}/registry\" \
+               \"$HOME/private\" \"$HOME/private/npm\"; do \
+               cat \"$dir/item\" 2>/dev/null; \
+               (echo x > \"$dir/new\") 2>/dev/null; \
+             done; true",
+        );
+        assert_eq!(assert_ok(&output).trim(), kept, "{label}");
+        assert!(!private.join("new").exists(), "{label}");
+        assert!(!private.join("npm/new").exists(), "{label}");
+        assert!(!tree.root.join("xdg/ai-jail/new").exists(), "{label}");
+    }
 }
 
 #[test]
-fn a_location_from_an_env_file_is_kept() {
+fn an_explicit_location_wins() {
     require_any_sandbox!();
-    let tree = Tree::new("env-file");
+    let tree = Tree::new("override");
     let file = tree.root.join("vars");
     write(&file, "GOPATH=/tmp/go\n", 0o600);
-    let output = tree.run(
-        &["--env-from-file", file.to_str().unwrap()],
-        "echo \"$GOPATH\"",
-    );
-    assert_eq!(assert_ok(&output).trim(), "/tmp/go");
+    let file = file.to_str().unwrap();
+    for flags in [["--env", "GOPATH=/tmp/go"], ["--env-from-file", file]] {
+        let output = tree.run(
+            &flags,
+            "echo \"$GOPATH\"; \
+             mkdir \"$(dirname \"$CARGO_HOME\")/go/pkg\" 2>/dev/null \
+               && echo \"store is writable\"; true",
+        );
+        assert_eq!(assert_ok(&output).trim(), "/tmp/go", "{flags:?}");
+    }
+
+    // The tool goes back to its own directory, with the access of the map.
+    let npm = tree.home().join(".npm");
+    write(&npm.join("item"), "host\n", 0o644);
+    let script = "echo \"[${npm_config_cache-}]\"; cat \"$HOME/.npm/item\"; \
+                  touch \"$HOME/.npm/new\" 2>/dev/null; true";
+    for (flag, writable) in [("--map", false), ("--rw-map", true)] {
+        let output = tree.run(&[flag, npm.to_str().unwrap()], script);
+        assert_eq!(assert_ok(&output).trim(), "[]\nhost", "{flag}");
+        assert_eq!(npm.join("new").exists(), writable, "{flag}");
+    }
 }
 
 #[test]
@@ -161,29 +248,85 @@ fn a_writable_map_keeps_the_rust_binaries_writable() {
 }
 
 #[test]
-fn opting_out_leaves_the_environment_and_home_alone() {
+fn opting_out_leaves_the_environment_and_store_alone() {
     require_any_sandbox!();
-    let tree = Tree::new("opt-out");
-    for flag in ["--no-toolchains", "--lockdown", "--no-private-home"] {
-        let output = tree.run(
-            &[flag],
-            "echo \"[${CARGO_HOME-}${GOPATH-}${npm_config_cache-}]\"",
-        );
-        assert_eq!(assert_ok(&output).trim(), "[]", "{flag}");
-        assert!(!tree.store().exists(), "{flag}");
+    let script = "echo \"[${CARGO_HOME-}${GOPATH-}${npm_config_cache-}]\"; \
+                  mkdir -p \"$HOME/.local/share/ai-jail/cache/npm/item\" \
+                    2>/dev/null && echo written; true";
+    let off = "no_toolchains = true\n";
+    for (name, flags, global, project) in [
+        ("flag", vec!["--no-toolchains"], "", ""),
+        ("lockdown", vec!["--lockdown"], "", ""),
+        ("global", vec![], off, ""),
+        // A repository cannot turn the caches on, but it can turn them off.
+        ("project", vec![], "", off),
+    ] {
+        let tree = Tree::new(&format!("opt-out-{name}"));
+        tree.global_config(global);
+        std::fs::write(tree.root.join("project/.ai-jail"), project).unwrap();
+        let output = tree.run(&flags, script);
+        assert_eq!(assert_ok(&output).trim(), "[]", "{name}");
+        assert!(!tree.store().exists(), "{name}");
+        // Nor is a store from an earlier launch writable.
+        std::fs::create_dir_all(tree.store().join("npm")).unwrap();
+        let output = tree.run(&flags, script);
+        assert_eq!(assert_ok(&output).trim(), "[]", "{name}");
     }
+
+    // The host's own caches are in reach here.
+    let tree = Tree::new("opt-out-home");
+    let output = tree.run(&["--no-private-home"], "echo \"[${GOPATH-}]\"");
+    assert_eq!(assert_ok(&output).trim(), "[]");
+    assert!(!tree.store().exists());
 }
 
 #[test]
-fn a_dry_run_names_the_store_without_creating_it() {
+fn a_dry_run_names_the_caches_without_creating_them() {
     let tree = Tree::new("dry-run");
     let output = tree.run(&["--dry-run"], "true");
     let stdout = assert_ok(&output);
-    let store = tree.store();
-    for access in ["file-read*", "file-write*"] {
-        let rule =
-            format!("(allow {access} (subpath \"{}\"))", store.display());
+    for dir in ["cargo/registry", "go/pkg", "npm"] {
+        let rule = format!(
+            "(allow file-read* file-write* (subpath \"{}\"))",
+            tree.store().join(dir).display()
+        );
         assert!(stdout.contains(&rule), "{rule}\n{stdout}");
     }
-    assert!(!store.exists());
+    assert!(!tree.store().exists());
+}
+
+/// `no_toolchains = false` in a config from before macOS had caches was never
+/// a choice about the network.
+#[test]
+fn choosing_toolchains_does_not_open_the_network() {
+    require_any_sandbox!();
+    let tree = Tree::new("offline");
+    // Filtered egress is on exactly when the child is given the proxy.
+    let run = |flags: &[&str]| {
+        let output =
+            tree.run(flags, "echo \"${GOPATH:+cache} ${http_proxy:+proxy}\"");
+        assert_ok(&output).trim().to_string()
+    };
+    assert_eq!(run(&["--allow-host", "example.com"]), "cache proxy");
+    assert_eq!(run(&[]), "cache");
+    assert_eq!(run(&["--toolchains"]), "cache");
+    tree.global_config("no_toolchains = false\n");
+    assert_eq!(run(&[]), "cache");
+
+    // The same choice in a saved profile, as a constraint and as a grant.
+    tree.global_config("");
+    assert_eq!(run(&["--save-config", "--toolchains"]), "cache");
+    let mut profiles =
+        std::fs::read_dir(tree.root.join("xdg/ai-jail/projects")).unwrap();
+    let profile = profiles.next().unwrap().unwrap().path();
+    let saved = std::fs::read_to_string(&profile).unwrap();
+    assert!(saved.contains("no_toolchains = false"), "{saved}");
+    assert_eq!(run(&[]), "cache");
+    let approved = saved
+        .replace("no_toolchains = false\n", "")
+        .replace("[grants]", "[grants]\nno_toolchains = false")
+        .replace("onboarding_complete = false", "onboarding_complete = true");
+    assert!(approved.contains("[grants]\nno_toolchains"), "{approved}");
+    write(&profile, &approved, 0o600);
+    assert_eq!(run(&[]), "cache");
 }

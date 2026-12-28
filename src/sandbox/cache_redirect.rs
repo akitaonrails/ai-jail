@@ -13,7 +13,10 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 /// Each tool's variable, its directory in the store, what it uses under
-/// `$HOME` without the variable, and where the downloads sit below that.
+/// `$HOME` without the variable, where the downloads sit below that, and what
+/// it may write in the store, where a trailing `*` stands for any ending.
+/// Nothing else there is writable: Cargo's settings or a `bin`, for example,
+/// would carry over to every later jail.
 ///
 /// All of them are set, whether or not the host has the tool's directory: on
 /// Linux a tool without a cache map can still write to the private home, on
@@ -21,50 +24,122 @@ use std::path::{Path, PathBuf};
 ///
 /// Maven and Gradle are left out: the JVM ignores the proxy variables that
 /// filtered egress relies on, and Gradle also needs loopback sockets.
-const CACHE_REDIRECTS: &[(&str, &str, &str, &str)] = &[
-    ("CARGO_HOME", CARGO_STORE, ".cargo", "registry"),
+const CACHE_REDIRECTS: &[(&str, &str, &str, &str, &[&str])] = &[
+    ("CARGO_HOME", "cargo", ".cargo", "registry", CARGO_WRITES),
     // GOPATH rather than GOMODCACHE: `go` keeps its checksum database next
     // to the module cache, and fails when it cannot write there.
-    ("GOPATH", "go", "go", "pkg"),
-    ("GOCACHE", "go-build", "Library/Caches/go-build", ""),
-    ("npm_config_cache", "npm", ".npm", ""),
-    // pnpm 10 and 11 read different variables for the store itself.
-    ("PNPM_HOME", "pnpm", "Library/pnpm", "store"),
+    ("GOPATH", "go", "go", "pkg", &["pkg"]),
+    ("GOCACHE", "go-build", "Library/Caches/go-build", "", ALL),
+    ("npm_config_cache", "npm", ".npm", "", ALL),
+    // pnpm 10 and 11 read different variables for the store itself. Both test
+    // for hard links in a `_tmp_` directory at the top of their home, and keep
+    // a store in the project when they cannot create it.
+    ("PNPM_HOME", "pnpm", "Library/pnpm", "store", PNPM_WRITES),
     // Yarn 2+. YARN_CACHE_FOLDER would override a cache that a project
     // commits to its repository.
-    ("YARN_GLOBAL_FOLDER", "yarn", ".yarn/berry", ""),
-    ("BUN_INSTALL_CACHE_DIR", "bun", ".bun/install/cache", ""),
-    ("PIP_CACHE_DIR", "pip", "Library/Caches/pip", ""),
-    ("UV_CACHE_DIR", "uv", ".cache/uv", ""),
-    ("DENO_DIR", "deno", "Library/Caches/deno", ""),
+    ("YARN_GLOBAL_FOLDER", "yarn", ".yarn/berry", "", ALL),
+    (
+        "BUN_INSTALL_CACHE_DIR",
+        "bun",
+        ".bun/install/cache",
+        "",
+        ALL,
+    ),
+    ("PIP_CACHE_DIR", "pip", "Library/Caches/pip", "", ALL),
+    ("UV_CACHE_DIR", "uv", ".cache/uv", "", ALL),
+    ("DENO_DIR", "deno", "Library/Caches/deno", "", ALL),
 ];
 
-const CARGO_STORE: &str = "cargo";
+/// The tool's directory holds nothing but its cache.
+const ALL: &[&str] = &[""];
 
-/// Point the package managers at the jail-owned store and make the store
-/// writable. A dry run reports the same policy without creating the store.
+/// The downloads, and the files Cargo locks them with.
+const CARGO_WRITES: &[&str] =
+    &["registry", "git", ".package-cache", ".package-cache-mutate"];
+
+/// pnpm 10 keeps the version that a project pins in `.tools`; pnpm 11 keeps
+/// it in the store.
+const PNPM_WRITES: &[&str] = &["store", ".tools", "_tmp_*"];
+
+/// Point the package managers at the jail-owned store. [`writable_paths`]
+/// lists what they may write there. A dry run reports the same policy
+/// without creating the store.
 pub(crate) fn apply(config: &mut Config, dry_run: bool) {
-    let root = toolchain_cache_root();
-    let entries = redirect_entries(config, &home_dir(), &root, |var| {
+    let store = store_root();
+    let mut entries = redirect_entries(config, &home_dir(), &store, |var| {
         std::env::var_os(var)
     });
-    if entries.is_empty() {
-        return;
-    }
-    // The profile can keep Cargo's directory in place only once it exists.
-    if !dry_run && let Err(e) = std::fs::create_dir_all(root.join(CARGO_STORE))
+    let usable = |dir: &Path| {
+        let ready = prepare(dir, dry_run);
+        if let Err(e) = &ready {
+            output::warn(&format!(
+                "The dependency cache {} is not used: {e}",
+                dir.display()
+            ));
+        }
+        ready.is_ok()
+    };
+    // The store and the `ai-jail` directory around it hold every tool's cache.
+    if entries.is_empty()
+        || !store.parent().is_some_and(&usable)
+        || !usable(&store)
     {
-        output::warn(&format!(
-            "Cannot create the dependency cache {}: {e}; package managers \
-             may fail in the sandbox",
-            root.display()
-        ));
         return;
     }
-    if !config.rw_maps.contains(&root) {
-        config.rw_maps.push(root);
-    }
+    entries.retain(|entry| {
+        entry
+            .split_once('=')
+            .is_some_and(|(_, dir)| usable(Path::new(dir)))
+    });
     config.env_pass.extend(entries);
+}
+
+/// Create a directory of the store. A jail can leave a link in its place,
+/// which must not decide where the next one writes.
+fn prepare(dir: &Path, dry_run: bool) -> Result<(), String> {
+    match dir.symlink_metadata() {
+        Ok(found) if found.is_dir() => Ok(()),
+        Ok(_) => Err("it is a link or a file, not a directory".into()),
+        Err(_) if dry_run => Ok(()),
+        Err(_) => std::fs::create_dir_all(dir).map_err(|e| e.to_string()),
+    }
+}
+
+/// The store, with the links above `ai-jail` resolved: the profile matches
+/// resolved paths, and a tool given one does not have to read the links. A
+/// relative XDG_DATA_HOME stays relative, so that it is refused.
+fn store_root() -> PathBuf {
+    let root = toolchain_cache_root();
+    match root.ancestors().nth(2) {
+        Some(data) if data.is_absolute() => {
+            canonicalize_existing_prefix(data).join("ai-jail/cache")
+        }
+        _ => root,
+    }
+}
+
+/// What this launch may write in the store, for each tool that was pointed
+/// at it. A link in the store is not resolved, so one that another jail left
+/// there cannot move the grant.
+pub(crate) fn writable_paths(config: &Config) -> Vec<PathBuf> {
+    if !cfg!(target_os = "macos") || !super::toolchains_apply(config) {
+        return Vec::new();
+    }
+    let root = store_root();
+    CACHE_REDIRECTS
+        .iter()
+        .map(|(var, dir, .., writes)| (var, root.join(dir), writes))
+        .filter(|(var, dir, _)| {
+            let entry = format!("{var}={}", dir.display());
+            config.env_pass().contains(&entry)
+        })
+        .flat_map(|(_, dir, writes)| {
+            // `components` drops the slash that joining "" leaves.
+            writes
+                .iter()
+                .map(move |name| dir.join(name).components().collect())
+        })
+        .collect()
 }
 
 /// The `NAME=VALUE` entries to add for `config`. A tool keeps its own
@@ -73,7 +148,7 @@ pub(crate) fn apply(config: &mut Config, dry_run: bool) {
 fn redirect_entries(
     config: &Config,
     home: &Path,
-    root: &Path,
+    store: &Path,
     host_env: impl Fn(&str) -> Option<OsString>,
 ) -> Vec<String> {
     let resolved = |maps: &[PathBuf]| -> Vec<PathBuf> {
@@ -85,26 +160,29 @@ fn redirect_entries(
     read_only.extend(resolved(&config.overlay_maps));
     let writable = resolved(&config.rw_maps);
 
-    // GOPATH must be absolute, and neither it nor a map can hold a ':'. A
-    // read-only map over the store wins against the write grant, and nothing
-    // in the trusted config directory may be shared.
-    let store = canonicalize_existing_prefix(root);
-    let Some(root) = root
+    // GOPATH must be absolute and cannot hold a ':'.
+    let Some(root) = store
         .to_str()
         .filter(|root| root.starts_with('/') && !root.contains(':'))
     else {
         return Vec::new();
     };
-    read_only.extend(
-        trusted_store_root().map(|dir| canonicalize_existing_prefix(&dir)),
-    );
-    if read_only.iter().any(|map| store.starts_with(map)) {
+    // A read-only map over the store wins against the write grant, and the
+    // trusted config directory must stay out of reach.
+    let trusted =
+        trusted_store_root().map(|dir| canonicalize_existing_prefix(&dir));
+    if trusted.as_ref().is_some_and(|dir| dir.starts_with(store))
+        || read_only
+            .iter()
+            .chain(&trusted)
+            .any(|dir| store.starts_with(dir))
+    {
         return Vec::new();
     }
 
     CACHE_REDIRECTS
         .iter()
-        .filter(|(var, _, default, downloads)| {
+        .filter(|(var, _, default, downloads, _)| {
             let passed = config.env_pass.iter().any(|entry| {
                 // npm reads its variables in any case.
                 config::parse_env_entry(entry)
@@ -132,7 +210,7 @@ fn redirect_entries(
 pub(crate) fn is_redirect_env(entry: &str) -> bool {
     entry.split_once('=').is_some_and(|(name, value)| {
         CACHE_REDIRECTS.iter().any(|(var, dir, ..)| {
-            *var == name && Path::new(value) == toolchain_cache_root().join(dir)
+            *var == name && Path::new(value) == store_root().join(dir)
         })
     })
 }
@@ -148,13 +226,6 @@ pub(crate) fn host_cargo_bin(config: &Config) -> Option<PathBuf> {
         .map_or_else(|| home_dir().join(".cargo"), PathBuf::from);
     Some(home.join("bin"))
         .filter(|bin| moved && bin.is_absolute() && bin.is_dir())
-}
-
-/// The Cargo home in the store, when this launch can write to the store.
-#[cfg(any(target_os = "macos", test))]
-pub(crate) fn cargo_store(config: &Config) -> Option<PathBuf> {
-    let uses_store = config.env_pass().iter().any(|e| is_redirect_env(e));
-    uses_store.then(|| toolchain_cache_root().join(CARGO_STORE))
 }
 
 #[cfg(test)]
@@ -285,6 +356,7 @@ mod tests {
             "/nonexistent/a:b",
             "ai-jail/cache",
             "/nonexistent/x/ai-jail/cache",
+            "/nonexistent/x",
         ] {
             let config = Config::default();
             let entries = redirect_entries(
@@ -314,13 +386,5 @@ mod tests {
         ] {
             assert!(!is_redirect_env(&other), "{other}");
         }
-        let config = |entry: String| Config {
-            env_pass: vec![entry],
-            ..Config::default()
-        };
-        // Any tool in the store can write to Cargo's part of it.
-        let npm = "npm_config_cache=/nonexistent/data/ai-jail/cache/npm";
-        assert_eq!(cargo_store(&config(npm.into())), Some(cargo.into()));
-        assert_eq!(cargo_store(&config("CARGO_HOME=/elsewhere".into())), None);
     }
 }

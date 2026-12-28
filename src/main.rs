@@ -634,25 +634,15 @@ fn run_audit_show() -> Result<i32, String> {
 /// `--no-network` (which keeps the sandbox fully offline) — and not a browser
 /// launch (browsers need real DNS and many domains).
 fn default_registry_egress_applies(config: &config::Config) -> bool {
-    // Linux only (issue #148): the toolchain default behavior — cache maps and
-    // this registry egress — is a Linux feature. macOS keeps its pre-v2.5.0
-    // posture (fully offline by default) rather than an unvalidated seatbelt
-    // egress path.
+    // Linux only (issue #148). macOS stays offline, also with an explicit
+    // `no_toolchains = false`: a config from before macOS had caches can hold
+    // it, and it was never a choice about the network.
     cfg!(target_os = "linux")
         && config.toolchains_enabled()
         && !config.lockdown_enabled()
         && config.network.is_none()
         && (config.browser_profile.is_none()
             || config.browser_profile_disabled())
-}
-
-/// Whether this launch gets toolchain binaries and dependency caches. On
-/// macOS only the private home needs them: `--no-private-home` shares the
-/// host's own toolchains and caches there.
-fn toolchains_apply(config: &config::Config) -> bool {
-    config.toolchains_enabled()
-        && !config.lockdown_enabled()
-        && (cfg!(target_os = "linux") || config.private_home_enabled())
 }
 
 /// Give a launch of a known API agent (one with a canonical API host in
@@ -888,13 +878,12 @@ pub(crate) fn finalize_launch_config_with_ssh(
              {name} will likely fail to start. Launch with --mise."
         ));
     }
-    if toolchains_apply(&config) {
+    if sandbox::toolchains_apply(&config) {
         let maps = sandbox::toolchain_maps();
         for spec in maps.ro {
-            if !toolchain_dest_already_mapped(&config, &spec)
-                && !(cfg!(target_os = "macos")
-                    && already_writable(&config, project, &spec))
-            {
+            let writable = cfg!(target_os = "macos")
+                && already_writable(&config, project, &spec);
+            if !writable && !toolchain_dest_already_mapped(&config, &spec) {
                 config.ro_maps.push(spec.into());
             }
         }
@@ -923,7 +912,7 @@ pub(crate) fn finalize_launch_config_with_ssh(
         config.env_pass = entries;
     }
     // After the env files, so that a cache location set in one is kept.
-    if cfg!(target_os = "macos") && toolchains_apply(&config) {
+    if cfg!(target_os = "macos") && sandbox::toolchains_apply(&config) {
         sandbox::cache_redirect::apply(&mut config, dry_run);
     }
     if config.agent_state_enabled() {
@@ -3134,6 +3123,15 @@ mod tests {
         // Linux (the feature is Linux-only; macOS stays offline, issue #148).
         assert_eq!(
             default_registry_egress_applies(&Config::default()),
+            cfg!(target_os = "linux")
+        );
+        // On macOS an explicit choice of toolchains, which profiles from
+        // before it had caches can hold, is not a choice about the network.
+        assert_eq!(
+            default_registry_egress_applies(&Config {
+                no_toolchains: Some(false),
+                ..Config::default()
+            }),
             cfg!(target_os = "linux")
         );
         // --no-network keeps the sandbox fully offline.
