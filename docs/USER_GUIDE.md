@@ -268,6 +268,8 @@ allow_private_hosts = ["llm.internal.example:8000"]
 
 A hostname without a port allows ports 443 and 80. Naming a port allows
 only that port for the entry, including for private addresses.
+Both host lists reject wildcard entries such as `*` and `*.example.com`.
+A parent hostname includes the parent itself and its subdomains.
 `--prompt-hosts` cannot override a missing port. If you get a 403 on Linux,
 use `--egress-log PATH` and look for `port-not-allowed` to confirm that the
 host matched and the requested port was outside the grant.

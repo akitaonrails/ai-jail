@@ -1248,22 +1248,10 @@ pub(crate) fn split_allow_entry(
 ) -> Result<(&str, Option<u16>), String> {
     let refuse =
         |why: &str| Err(format!("invalid allowlist entry {entry:?}: {why}"));
-    // `*` is a glob in `--mask` and `--deny-path`, so writing it here reads
-    // as "any host". This list matches names literally, so the entry would
-    // parse, launch, and then match only a host called `*`: a dead box with
-    // no error anywhere. Refuse it and name both ways to get what it looks
-    // like it means. `example.com` already covers its own subdomains, which
-    // is what `*.example.com` is reaching for.
-    if entry == "*" || entry.starts_with("*:") {
+    if entry.contains('*') {
         return refuse(
-            "a wildcard is not a host here: name each host, or use --network for \
-             unrestricted egress",
-        );
-    }
-    if entry.starts_with("*.") {
-        return refuse(
-            "'*.' is not needed: an entry already matches its subdomains, so write \
-             the parent host",
+            "wildcards are unsupported; name the intended hosts explicitly. \
+             A parent hostname also matches its subdomains",
         );
     }
     let parse_port = |text: &str| match text.parse::<u16>() {
@@ -2513,24 +2501,23 @@ mod tests {
 
     #[test]
     fn a_wildcard_allow_entry_is_refused_instead_of_matching_nothing() {
-        for entry in ["*", "*:443", "*:22"] {
-            let err = validate_allowlist(&entries(&[entry])).unwrap_err();
-            assert!(err.contains("wildcard"), "{entry}: {err}");
-            // The message has to name the way to get what the user meant.
-            assert!(err.contains("--network"), "{entry}: {err}");
+        for entry in [
+            "*",
+            "*:443",
+            "*.example.com",
+            "*.example.com:8443",
+            "*.",
+            "api*.example.com",
+        ] {
+            let err = validate_allowlist(&entries(&["example.org", entry]))
+                .unwrap_err();
+            assert!(err.contains(entry), "{entry}: {err}");
+            assert!(err.contains("wildcards are unsupported"), "{err}");
+            assert!(
+                err.contains("name the intended hosts explicitly"),
+                "{err}"
+            );
         }
-        // A subdomain wildcard is redundant rather than fatal, and the
-        // message says what to write instead.
-        let err = validate_allowlist(&entries(&["*.example.com"])).unwrap_err();
-        assert!(err.contains("'*.' is not needed"), "{err}");
-        assert!(err.contains("parent host"), "{err}");
-        // Mixing does not smuggle the entry past validation, in either list.
-        // The private-host list matters more: a wildcard there would let any
-        // name resolve to an internal address, which is the guard this whole
-        // path exists for.
-        assert!(validate_allowlist(&entries(&["*", "example.com"])).is_err());
-        assert!(validate_allowlist(&entries(&["example.com", "*:22"])).is_err());
-        // Nothing legitimate is caught by the guard.
         assert!(
             validate_allowlist(&entries(&[
                 "example.com",
