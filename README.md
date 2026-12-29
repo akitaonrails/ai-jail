@@ -617,7 +617,9 @@ home ai-jail sets the variable each tool reads instead: `CARGO_HOME`, `GOPATH`,
   still applies to projects under your home directory. To use the host's
   settings and cache everywhere, pass `--rw-map ~/.cargo`.
 - A tool keeps its own location if you pass its variable with `--env`, or map
-  the directory where it keeps its downloads.
+  the directory where it keeps its downloads. ai-jail then adds no access for
+  it. It also leaves out a cache that you deny or make read-only, and one that
+  has a link where the tool would write.
 - Maven and Gradle are not covered.
 - Go and pip check certificates through macOS, so their downloads also need
   `--macos-trustd`. uv needs `--macos-host-ipc`.

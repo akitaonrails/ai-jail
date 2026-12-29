@@ -61,16 +61,100 @@ const CARGO_WRITES: &[&str] =
 /// it in the store.
 const PNPM_WRITES: &[&str] = &["store", ".tools", "_tmp_*"];
 
-/// Point the package managers at the jail-owned store. [`writable_paths`]
-/// lists what they may write there. A dry run reports the same policy
-/// without creating the store.
-pub(crate) fn apply(config: &mut Config, dry_run: bool) {
-    let store = store_root();
-    let mut entries = redirect_entries(config, &home_dir(), &store, |var| {
+/// The caches that this launch uses: every tool's that [`plan`] checked and
+/// found usable, and no other. The child's environment, the Seatbelt grants
+/// and the access review are all read from here, so none of them has to
+/// recognise a cache by its path.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct CachePlan {
+    caches: Vec<Cache>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Cache {
+    var: &'static str,
+    dir: PathBuf,
+    writes: &'static [&'static str],
+}
+
+impl CachePlan {
+    /// The variables that point a tool at its cache.
+    pub(crate) fn names(&self) -> impl Iterator<Item = &'static str> {
+        self.caches.iter().map(|cache| cache.var)
+    }
+
+    /// These variables, as `--env` entries.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn env(&self) -> Vec<String> {
+        self.caches
+            .iter()
+            .map(|cache| format!("{}={}", cache.var, cache.dir.display()))
+            .collect()
+    }
+
+    /// What the tools may write. A link in the store is not resolved, so one
+    /// that another jail leaves there cannot move the grant.
+    pub(crate) fn writable_paths(&self) -> Vec<PathBuf> {
+        self.caches.iter().flat_map(Cache::writable_paths).collect()
+    }
+}
+
+impl Cache {
+    fn writable_paths(&self) -> impl Iterator<Item = PathBuf> {
+        // `components` drops the slash that joining "" leaves.
+        self.writes
+            .iter()
+            .map(|name| self.dir.join(name).components().collect())
+    }
+
+    /// Create the directory, and refuse a link where the tool would write:
+    /// the grant does not follow it.
+    fn prepare(&self, dry_run: bool) -> Result<(), String> {
+        prepare(&self.dir, dry_run)?;
+        match self.writable_paths().find(|path| path.is_symlink()) {
+            Some(link) => Err(format!("{} is a link", link.display())),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Decide which package managers use the jail-owned store in this launch, and
+/// create their directories there. A dry run reports the same plan without
+/// creating them.
+pub(crate) fn plan(
+    config: &Config,
+    project: &Path,
+    dry_run: bool,
+) -> CachePlan {
+    if !cfg!(target_os = "macos") || !super::toolchains_apply(config) {
+        return CachePlan::default();
+    }
+    // npm reads its variable in any case, and upper case is the usual one.
+    let host_env = |var: &str| {
         std::env::var_os(var)
-    });
-    let usable = |dir: &Path| {
-        let ready = prepare(dir, dry_run);
+            .or_else(|| std::env::var_os(var.to_ascii_uppercase()))
+    };
+    plan_in(
+        config,
+        project,
+        &home_dir(),
+        &store_root(),
+        dry_run,
+        host_env,
+    )
+}
+
+/// [`plan`] for a given home and store, on any platform.
+pub(crate) fn plan_in(
+    config: &Config,
+    project: &Path,
+    home: &Path,
+    store: &Path,
+    dry_run: bool,
+    host_env: impl Fn(&str) -> Option<OsString>,
+) -> CachePlan {
+    let mut caches = requested(config, home, store, host_env);
+    let usable = |dir: &Path, ready: Result<(), String>| {
         if let Err(e) = &ready {
             output::warn(&format!(
                 "The dependency cache {} is not used: {e}",
@@ -80,18 +164,67 @@ pub(crate) fn apply(config: &mut Config, dry_run: bool) {
         ready.is_ok()
     };
     // The store and the `ai-jail` directory around it hold every tool's cache.
-    if entries.is_empty()
-        || !store.parent().is_some_and(&usable)
-        || !usable(&store)
+    let shared = |dir: &Path| usable(dir, prepare(dir, dry_run));
+    if caches.is_empty()
+        || !store.parent().is_some_and(shared)
+        || !shared(store)
     {
-        return;
+        return CachePlan::default();
     }
-    entries.retain(|entry| {
-        entry
-            .split_once('=')
-            .is_some_and(|(_, dir)| usable(Path::new(dir)))
+    caches.retain(|cache| usable(&cache.dir, cache.prepare(dry_run)));
+    // After creating them, because a glob matches only what exists.
+    let closed = closed_paths(config, project, home, store);
+    caches.retain(|cache| {
+        !cache
+            .writable_paths()
+            .any(|path| closed.iter().any(|dir| path.starts_with(dir)))
     });
-    config.env_pass.extend(entries);
+    CachePlan { caches }
+}
+
+/// What the user makes read-only or denies, as the profile will: with globs
+/// and exceptions applied. A glob that cannot match in the store is skipped:
+/// expanding it would search the whole project once more.
+fn closed_paths(
+    config: &Config,
+    project: &Path,
+    home: &Path,
+    store: &Path,
+) -> Vec<PathBuf> {
+    let expand = |paths: &[PathBuf], exceptions: &[PathBuf]| {
+        let paths: Vec<_> = paths
+            .iter()
+            .filter(|path| {
+                if !super::has_glob_meta(path) {
+                    return true;
+                }
+                let (base, _) = super::glob_base_and_pattern(path, project);
+                let base = canonicalize_existing_prefix(&base);
+                store.starts_with(&base) || base.starts_with(store)
+            })
+            .cloned()
+            .collect();
+        super::expand_mask_patterns(&paths, exceptions, project)
+    };
+    let maps = config.ro_maps.iter().chain(&config.overlay_maps);
+    let hidden = config
+        .hide_dotdirs
+        .iter()
+        .map(|name| home.join(format!(".{}", name.trim_start_matches('.'))));
+    maps.map(|map| config::map_source(map))
+        .chain(hidden)
+        .chain(expand(&config.mask, &config.mask_exceptions))
+        .chain(expand(&config.deny_paths, &config.deny_path_exceptions))
+        .map(|path| canonicalize_existing_prefix(&path))
+        .collect()
+}
+
+/// Whether the user passes the variable. npm reads its own in any case.
+fn is_passed(config: &Config, var: &str) -> bool {
+    config.env_pass.iter().any(|entry| {
+        config::parse_env_entry(entry)
+            .is_ok_and(|(name, _)| name.eq_ignore_ascii_case(var))
+    })
 }
 
 /// Create a directory of the store. A jail can leave a link in its place,
@@ -118,76 +251,43 @@ fn store_root() -> PathBuf {
     }
 }
 
-/// What this launch may write in the store, for each tool that was pointed
-/// at it. A link in the store is not resolved, so one that another jail left
-/// there cannot move the grant.
-pub(crate) fn writable_paths(config: &Config) -> Vec<PathBuf> {
-    if !cfg!(target_os = "macos") || !super::toolchains_apply(config) {
-        return Vec::new();
-    }
-    let root = store_root();
-    CACHE_REDIRECTS
-        .iter()
-        .map(|(var, dir, .., writes)| (var, root.join(dir), writes))
-        .filter(|(var, dir, _)| {
-            let entry = format!("{var}={}", dir.display());
-            config.env_pass().contains(&entry)
-        })
-        .flat_map(|(_, dir, writes)| {
-            // `components` drops the slash that joining "" leaves.
-            writes
-                .iter()
-                .map(move |name| dir.join(name).components().collect())
-        })
-        .collect()
-}
-
-/// The `NAME=VALUE` entries to add for `config`. A tool keeps its own
-/// setting when the user already passes the variable, or maps the place the
-/// tool keeps its downloads.
-fn redirect_entries(
+/// The caches to use for `config`, before looking at what is in the store. A
+/// tool keeps its own setting when the user already passes the variable, or
+/// maps the place the tool keeps its downloads.
+fn requested(
     config: &Config,
     home: &Path,
     store: &Path,
     host_env: impl Fn(&str) -> Option<OsString>,
-) -> Vec<String> {
+) -> Vec<Cache> {
     let resolved = |maps: &[PathBuf]| -> Vec<PathBuf> {
         maps.iter()
             .map(|map| canonicalize_existing_prefix(&config::map_source(map)))
             .collect()
     };
-    let mut read_only = resolved(&config.ro_maps);
-    read_only.extend(resolved(&config.overlay_maps));
-    let writable = resolved(&config.rw_maps);
+    let mut mapped = resolved(&config.ro_maps);
+    mapped.extend(resolved(&config.overlay_maps));
+    mapped.extend(resolved(&config.rw_maps));
 
-    // GOPATH must be absolute and cannot hold a ':'.
-    let Some(root) = store
+    // GOPATH must be absolute and cannot hold a ':'. A '*' would widen the
+    // grants.
+    if !store
         .to_str()
-        .filter(|root| root.starts_with('/') && !root.contains(':'))
-    else {
-        return Vec::new();
-    };
-    // A read-only map over the store wins against the write grant, and the
-    // trusted config directory must stay out of reach.
-    let trusted =
-        trusted_store_root().map(|dir| canonicalize_existing_prefix(&dir));
-    if trusted.as_ref().is_some_and(|dir| dir.starts_with(store))
-        || read_only
-            .iter()
-            .chain(&trusted)
-            .any(|dir| store.starts_with(dir))
+        .is_some_and(|root| root.starts_with('/') && !root.contains([':', '*']))
     {
         return Vec::new();
     }
-
+    // The trusted config directory must stay out of reach.
+    let trusted =
+        trusted_store_root().map(|dir| canonicalize_existing_prefix(&dir));
+    if trusted
+        .is_some_and(|dir| dir.starts_with(store) || store.starts_with(&dir))
+    {
+        return Vec::new();
+    }
     CACHE_REDIRECTS
         .iter()
         .filter(|(var, _, default, downloads, _)| {
-            let passed = config.env_pass.iter().any(|entry| {
-                // npm reads its variables in any case.
-                config::parse_env_entry(entry)
-                    .is_ok_and(|(name, _)| name.eq_ignore_ascii_case(var))
-            });
             // The child sees the host's value only with --inherit-env.
             let current = config
                 .inherit_env_enabled()
@@ -196,32 +296,27 @@ fn redirect_entries(
                 .map_or_else(|| home.join(default), PathBuf::from);
             let downloads =
                 canonicalize_existing_prefix(&current.join(downloads));
-            let mapped = read_only.iter().chain(&writable).any(|map| {
-                downloads.starts_with(map) || map.starts_with(&downloads)
-            });
-            !passed && !mapped
+            !is_passed(config, var)
+                && !mapped.iter().any(|map| {
+                    downloads.starts_with(map) || map.starts_with(&downloads)
+                })
         })
-        .map(|(var, dir, ..)| format!("{var}={root}/{dir}"))
+        .map(|&(var, dir, .., writes)| Cache {
+            var,
+            dir: store.join(dir),
+            writes,
+        })
         .collect()
-}
-
-/// Whether `entry` is one that [`apply`] adds: it names the jail-owned
-/// store and carries nothing from the host environment.
-pub(crate) fn is_redirect_env(entry: &str) -> bool {
-    entry.split_once('=').is_some_and(|(name, value)| {
-        CACHE_REDIRECTS.iter().any(|(var, dir, ..)| {
-            *var == name && Path::new(value) == store_root().join(dir)
-        })
-    })
 }
 
 /// The host's Cargo `bin`, when this launch moves Cargo's home. mise looks for
 /// Rust in `CARGO_HOME/bin`, which is empty in the store.
 #[cfg(target_os = "macos")]
 pub(crate) fn host_cargo_bin(config: &Config) -> Option<PathBuf> {
-    let moved = config.env_pass().iter().any(|entry| {
-        entry.starts_with("CARGO_HOME=") && is_redirect_env(entry)
-    });
+    let moved = config
+        .dependency_caches
+        .names()
+        .any(|var| var == "CARGO_HOME");
     let home = std::env::var_os("CARGO_HOME")
         .map_or_else(|| home_dir().join(".cargo"), PathBuf::from);
     Some(home.join("bin"))
@@ -235,22 +330,26 @@ mod tests {
     const HOME: &str = "/nonexistent/u";
     const ROOT: &str = "/nonexistent/u/.local/share/ai-jail/cache";
 
-    fn entries(config: &Config) -> Vec<String> {
-        redirect_entries(config, Path::new(HOME), Path::new(ROOT), |_| None)
+    /// A dry run, so nothing is created.
+    fn planned_at(config: &Config, store: &str) -> CachePlan {
+        let project = Path::new("/nonexistent/project");
+        let (home, store) = (Path::new(HOME), Path::new(store));
+        plan_in(config, project, home, store, true, |_| None)
     }
 
-    fn names(config: &Config) -> Vec<String> {
-        entries(config)
-            .iter()
-            .map(|entry| entry.split_once('=').unwrap().0.to_string())
-            .collect()
+    fn planned(config: &Config) -> CachePlan {
+        planned_at(config, ROOT)
     }
 
-    fn all_but(skipped: &[&str]) -> Vec<String> {
+    fn names(config: &Config) -> Vec<&'static str> {
+        planned(config).names().collect()
+    }
+
+    fn all_but(skipped: &[&str]) -> Vec<&'static str> {
         CACHE_REDIRECTS
             .iter()
-            .map(|(var, ..)| var.to_string())
-            .filter(|var| !skipped.contains(&var.as_str()))
+            .map(|(var, ..)| *var)
+            .filter(|var| !skipped.contains(var))
             .collect()
     }
 
@@ -260,7 +359,7 @@ mod tests {
 
     #[test]
     fn every_tool_gets_its_own_directory_in_the_store() {
-        let entries = entries(&Config::default());
+        let entries = planned(&Config::default()).env();
         assert_eq!(entries.len(), CACHE_REDIRECTS.len());
         assert!(entries.contains(&format!("CARGO_HOME={ROOT}/cargo")));
         assert!(entries.contains(&format!("npm_config_cache={ROOT}/npm")));
@@ -279,13 +378,104 @@ mod tests {
                 "UV_CACHE_DIR".into(),
                 // npm accepts either case.
                 "NPM_CONFIG_CACHE=/tmp/npm".into(),
+                // Naming the store does not make it a cache of this launch.
+                format!("DENO_DIR={ROOT}/deno"),
             ],
             ..Config::default()
         };
+        let plan = planned(&config);
         assert_eq!(
-            names(&config),
-            all_but(&["GOCACHE", "UV_CACHE_DIR", "npm_config_cache"])
+            plan.names().collect::<Vec<_>>(),
+            all_but(&[
+                "GOCACHE",
+                "UV_CACHE_DIR",
+                "npm_config_cache",
+                "DENO_DIR"
+            ])
         );
+        let paths = plan.writable_paths();
+        for own in ["go-build", "uv", "npm", "deno"] {
+            let own = Path::new(ROOT).join(own);
+            assert!(!paths.iter().any(|path| path.starts_with(&own)));
+        }
+    }
+
+    #[test]
+    fn a_cache_that_fails_preflight_is_left_out() {
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("ai-jail-cache-plan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = root.join("ai-jail/cache");
+        let other = root.join("other");
+        for dir in [&store.join("cargo"), &store.join("pnpm"), &other] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        // The directory itself, or a place below it that the tool writes to.
+        for link in ["npm", "cargo/registry", "pnpm/store"] {
+            std::os::unix::fs::symlink(&other, store.join(link)).unwrap();
+        }
+        std::fs::write(store.join("uv"), "").unwrap();
+        let skipped = ["npm_config_cache", "CARGO_HOME", "PNPM_HOME"];
+        let skipped = [&skipped[..], &["UV_CACHE_DIR"]].concat();
+
+        let run = |dry_run| {
+            let config = Config::default();
+            plan_in(&config, &root, &root, &store, dry_run, |_| None)
+        };
+        let dry = run(true);
+        assert!(!store.join("go").exists());
+        let plan = run(false);
+        assert!(store.join("go").is_dir());
+        assert_eq!(dry, plan);
+        assert_eq!(plan.names().collect::<Vec<_>>(), all_but(&skipped));
+        let paths = plan.writable_paths();
+        for dir in ["npm", "cargo", "pnpm", "uv"] {
+            let dir = store.join(dir);
+            assert!(!paths.iter().any(|path| path.starts_with(&dir)));
+        }
+
+        // A link in place of the whole store leaves nothing.
+        std::fs::remove_dir_all(&store).unwrap();
+        std::os::unix::fs::symlink(&other, &store).unwrap();
+        assert_eq!(run(false), CachePlan::default());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_denied_cache_is_left_out() {
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("ai-jail-cache-deny-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = root.join("ai-jail/cache");
+        let names = |config: Config| {
+            // The globs match on the first launch as well.
+            let _ = std::fs::remove_dir_all(&store);
+            plan_in(&config, &root, &root, &store, false, |_| None)
+                .names()
+                .collect::<Vec<_>>()
+        };
+        let deny = |path: &str, except: &str| Config {
+            deny_paths: vec![store.join(path)],
+            deny_path_exceptions: vec![store.join(except)],
+            ..Config::default()
+        };
+        assert_eq!(names(deny("n*", "none")), all_but(&["npm_config_cache"]));
+        assert_eq!(
+            names(deny("*o", "go")),
+            all_but(&["CARGO_HOME", "DENO_DIR"])
+        );
+        assert_eq!(names(deny("npm", "npm")), all_but(&[]));
+        let mask = Config {
+            // The second one is relative to the project.
+            mask: vec![store.join("u?"), "ai-jail/cache/p[i]p".into()],
+            ..Config::default()
+        };
+        assert_eq!(names(mask), all_but(&["UV_CACHE_DIR", "PIP_CACHE_DIR"]));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -332,9 +522,10 @@ mod tests {
                 rw_maps: vec!["/nonexistent/go".into()],
                 ..Config::default()
             };
-            redirect_entries(&config, Path::new(HOME), Path::new(ROOT), host)
-                .iter()
-                .any(|entry| entry.starts_with("GOPATH="))
+            let (home, store) = (Path::new(HOME), Path::new(ROOT));
+            plan_in(&config, home, home, store, true, host)
+                .names()
+                .any(|var| var == "GOPATH")
         };
         assert!(!redirected(true));
         assert!(redirected(false));
@@ -346,7 +537,23 @@ mod tests {
             ro_maps: maps(&[".local/share"]),
             ..Config::default()
         };
-        assert!(entries(&read_only_store).is_empty());
+        assert_eq!(planned(&read_only_store), CachePlan::default());
+        let hidden_store = Config {
+            hide_dotdirs: vec!["local".into()],
+            ..Config::default()
+        };
+        assert_eq!(planned(&hidden_store), CachePlan::default());
+        let store = Path::new(ROOT);
+        let some = Config {
+            ro_maps: vec![store.join("uv")],
+            deny_paths: vec![store.join("npm")],
+            mask: vec![store.join("go/pkg")],
+            ..Config::default()
+        };
+        assert_eq!(
+            names(&some),
+            all_but(&["UV_CACHE_DIR", "npm_config_cache", "GOPATH"])
+        );
         let _lock = crate::test_utils::ENV_LOCK.lock().unwrap();
         let _config = crate::test_utils::EnvVarGuard::set(
             "XDG_CONFIG_HOME",
@@ -354,37 +561,13 @@ mod tests {
         );
         for root in [
             "/nonexistent/a:b",
+            "/nonexistent/a*b",
             "ai-jail/cache",
             "/nonexistent/x/ai-jail/cache",
             "/nonexistent/x",
         ] {
-            let config = Config::default();
-            let entries = redirect_entries(
-                &config,
-                Path::new(HOME),
-                Path::new(root),
-                |_| None,
-            );
-            assert!(entries.is_empty(), "{root}");
-        }
-    }
-
-    #[test]
-    fn only_store_locations_count_as_redirects() {
-        let _lock = crate::test_utils::ENV_LOCK.lock().unwrap();
-        let _data = crate::test_utils::EnvVarGuard::set(
-            "XDG_DATA_HOME",
-            "/nonexistent/data",
-        );
-        let cargo = "/nonexistent/data/ai-jail/cache/cargo";
-        assert!(is_redirect_env(&format!("CARGO_HOME={cargo}")));
-        for other in [
-            "CARGO_HOME".to_string(),
-            "CARGO_HOME=/elsewhere".to_string(),
-            format!("GOPATH={cargo}"),
-            format!("API_TOKEN={cargo}"),
-        ] {
-            assert!(!is_redirect_env(&other), "{other}");
+            let plan = planned_at(&Config::default(), root);
+            assert_eq!(plan, CachePlan::default(), "{root}");
         }
     }
 }

@@ -912,9 +912,8 @@ pub(crate) fn finalize_launch_config_with_ssh(
         config.env_pass = entries;
     }
     // After the env files, so that a cache location set in one is kept.
-    if cfg!(target_os = "macos") && sandbox::toolchains_apply(&config) {
-        sandbox::cache_redirect::apply(&mut config, dry_run);
-    }
+    config.dependency_caches =
+        sandbox::cache_redirect::plan(&config, project, dry_run);
     if config.agent_state_enabled() {
         let harnesses: Vec<String> = config
             .effective_harnesses()

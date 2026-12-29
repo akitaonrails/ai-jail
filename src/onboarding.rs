@@ -1021,7 +1021,6 @@ fn secret_env_name(name: &str) -> bool {
 fn open_env_entry(entry: &str) -> bool {
     entry != "MISE_NOT_FOUND_AUTO_INSTALL=false"
         && !crate::ssh_restricted::is_runtime_env(entry)
-        && !crate::sandbox::cache_redirect::is_redirect_env(entry)
 }
 
 fn open_grant(kind: &str, harness: &str, saved: Option<bool>) -> GrantSpec {
@@ -3051,12 +3050,16 @@ pub(crate) fn render_effective_access_with_forge(
             lines.push(format!("- {category}: {label} {}; mapped tree access; exact encoded source/destination; readable data can leave through allowed network access", safe_path(&displayed_path)?));
         }
     }
-    let caches = crate::sandbox::cache_redirect::writable_paths(config)
-        .iter()
-        .map(|path| safe_path(path))
-        .collect::<Result<Vec<_>, _>>()?;
-    if !caches.is_empty() {
-        lines.push(format!("- [WARN] ALLOWED: jail-owned dependency caches {}; read and write; downloads are kept for later jails; readable data can leave through allowed network access", caches.join(", ")));
+    let cache_names: Vec<_> = config.dependency_caches.names().collect();
+    if !cache_names.is_empty() {
+        let paths = config
+            .dependency_caches
+            .writable_paths()
+            .iter()
+            .map(|path| safe_path(path))
+            .collect::<Result<Vec<_>, _>>()?;
+        lines.push(format!("- [WARN] ALLOWED: jail-owned dependency caches {}; read and write; downloads are kept for later jails; readable data can leave through allowed network access", paths.join(", ")));
+        lines.push(format!("- [WARN] ALLOWED: generated variables {}; they point only to the jail-owned dependency cache, where package managers keep downloads instead of in the host cache", cache_names.join(", ")));
     }
     if !config.allow_hosts.is_empty() {
         lines.push(format!("- [WARN] ALLOWED: public hosts {}; filtered TCP connections; named hosts and subdomains with private/loopback resolution blocked; services can receive readable jail data", config.allow_hosts.iter().map(|v| escape_control_bytes(v)).collect::<Vec<_>>().join(", ")));
@@ -3118,7 +3121,7 @@ pub(crate) fn render_effective_access_with_forge(
             lines.push(format!("- cpus={}", escape_control_bytes(cpus)));
         }
     }
-    if config.env_pass.is_empty() {
+    if config.env_pass.is_empty() && cache_names.is_empty() {
         lines.push(
             "Environment names: none beyond the built-in safe allowlist".into(),
         );
@@ -3130,23 +3133,10 @@ pub(crate) fn render_effective_access_with_forge(
         }
         names.sort();
         names.dedup();
-        lines.push(format!("Environment names: {}", names.join(", ")));
-        let (cache_names, names): (Vec<_>, Vec<_>) =
-            names.into_iter().partition(|name| {
-                config
-                    .env_pass
-                    .iter()
-                    .filter(|entry| {
-                        let raw = entry
-                            .split_once('=')
-                            .map_or(entry.as_str(), |v| v.0);
-                        escape_control_bytes(raw) == *name
-                    })
-                    .all(|e| crate::sandbox::cache_redirect::is_redirect_env(e))
-            });
-        if !cache_names.is_empty() {
-            lines.push(format!("- [WARN] ALLOWED: generated variables {}; they point only to the jail-owned dependency cache, where package managers keep downloads instead of in the host cache", cache_names.join(", ")));
-        }
+        let mut all = names.clone();
+        all.extend(cache_names.iter().map(|name| name.to_string()));
+        all.sort();
+        lines.push(format!("Environment names: {}", all.join(", ")));
         for name in names {
             let restricted_ssh_runtime = matches!(
                 name.as_str(),
@@ -3411,55 +3401,63 @@ mod tests {
     }
 
     #[test]
-    fn dependency_cache_variables_are_allowed_only_for_the_store() {
-        let _lock = crate::test_utils::ENV_LOCK.lock().unwrap();
-        let _data = crate::test_utils::EnvVarGuard::set(
-            "XDG_DATA_HOME",
-            "/nonexistent/data",
-        );
+    fn the_review_names_the_caches_in_the_plan_and_no_others() {
         let project = std::env::temp_dir();
-        let config = |value: &str| Config {
-            env_pass: vec![
-                format!("GOPATH={value}"),
-                "UV_CACHE_DIR=/nonexistent/data/ai-jail/cache/uv".into(),
-            ],
+        let store = Path::new("/nonexistent/data/ai-jail/cache");
+        let mut config = Config {
+            env_pass: [
+                "CARGO_HOME",
+                "GOCACHE",
+                "npm_config_cache",
+                "PNPM_HOME",
+                "YARN_GLOBAL_FOLDER",
+                "BUN_INSTALL_CACHE_DIR",
+                "PIP_CACHE_DIR",
+            ]
+            .map(|var| format!("{var}=/elsewhere"))
+            .to_vec(),
             ..Config::default()
         };
-        let store = config("/nonexistent/data/ai-jail/cache/go");
-        let review = review_of(&store, None);
-        let line = "- [WARN] ALLOWED: generated variables GOPATH, \
-                    UV_CACHE_DIR; they point only to the jail-owned \
-                    dependency cache, where package managers keep downloads \
-                    instead of in the host cache";
-        assert!(review.lines().any(|l| l == line), "{review}");
-        assert!(!review.contains("host environment variable"));
-        // Linux shows its caches as maps.
-        assert_eq!(
-            review.contains(
-                "- [WARN] ALLOWED: jail-owned dependency caches \
-                 /nonexistent/data/ai-jail/cache/go/pkg, \
-                 /nonexistent/data/ai-jail/cache/uv; read and write;"
-            ),
-            cfg!(target_os = "macos"),
-            "{review}"
+        config.dependency_caches = crate::sandbox::cache_redirect::plan_in(
+            &config,
+            &project,
+            &project,
+            store,
+            true,
+            |_| None,
         );
-
-        // A name the review has to escape is still listed as open.
-        let mut odd = store.clone();
-        odd.env_pass.push("API\u{200b}_TOKEN=secret".into());
-        let review = review_of(&odd, None);
-        assert!(
-            review.contains("[ERROR] OPEN: host environment"),
-            "{review}"
+        config.env_pass.clear();
+        let review = review_of(&config, None);
+        let has = |line: &str| {
+            assert!(review.lines().any(|l| l == line), "{line}\n{review}")
+        };
+        has("- [WARN] ALLOWED: jail-owned dependency caches \
+             /nonexistent/data/ai-jail/cache/go/pkg, \
+             /nonexistent/data/ai-jail/cache/uv, \
+             /nonexistent/data/ai-jail/cache/deno; read and write; downloads are kept for \
+             later jails; readable data can leave through allowed network \
+             access");
+        has(
+            "- [WARN] ALLOWED: generated variables GOPATH, UV_CACHE_DIR, \
+             DENO_DIR; they point only to the jail-owned dependency cache, \
+             where package managers keep downloads instead of in the host \
+             cache",
         );
-        assert!(!effective_has_open_authority(&store, &project).unwrap());
+        has("Environment names: DENO_DIR, GOPATH, UV_CACHE_DIR");
+        assert!(!effective_has_open_authority(&config, &project).unwrap());
 
-        let elsewhere = config("/elsewhere/go");
+        // The same location from the user is not a cache of this launch.
+        let named = Config {
+            env_pass: vec![format!("GOPATH={}/go", store.display())],
+            ..Config::default()
+        };
+        let review = review_of(&named, None);
+        assert!(!review.contains("dependency caches"), "{review}");
         assert!(
-            env_line(&review_of(&elsewhere, None), "GOPATH")
+            env_line(&review, "GOPATH")
                 .contains("[ERROR] OPEN: host environment")
         );
-        assert!(effective_has_open_authority(&elsewhere, &project).unwrap());
+        assert!(effective_has_open_authority(&named, &project).unwrap());
     }
 
     #[test]

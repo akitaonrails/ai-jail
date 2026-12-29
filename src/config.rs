@@ -186,6 +186,10 @@ pub struct Config {
     /// Physical target of a linked global policy, for sandbox exclusion.
     #[serde(skip)]
     pub(crate) linked_global_policy: Option<PathBuf>,
+    /// The dependency caches this launch uses (macOS). Runtime only: decided
+    /// when the launch is finalized, never read from or written to a file.
+    #[serde(skip)]
+    pub(crate) dependency_caches: crate::sandbox::cache_redirect::CachePlan,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub command: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -5868,6 +5872,7 @@ no_gpu = true
         let config = Config {
             runtime_harnesses: Vec::new(),
             linked_global_policy: None,
+            dependency_caches: Default::default(),
             command: vec!["claude".into()],
             rw_maps: vec![PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")],
             ro_maps: vec![PathBuf::from("/opt/data")],
@@ -9344,6 +9349,7 @@ hide_dotdirs = [".my_secrets"]
         let config = Config {
             runtime_harnesses: Vec::new(),
             linked_global_policy: None,
+            dependency_caches: Default::default(),
             command: vec!["codex".into()],
             rw_maps: vec![PathBuf::from("/tmp/shared")],
             ro_maps: vec![],

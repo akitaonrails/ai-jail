@@ -37,7 +37,7 @@ cli_flags = ["--toolchains", "--no-toolchains"]
 enforced_by = [
   "src/main.rs::default_registry_egress_applies",
   "src/sandbox/mod.rs::toolchains_apply",
-  "src/sandbox/cache_redirect.rs::apply",
+  "src/sandbox/cache_redirect.rs::plan",
   "src/sandbox/cache_redirect.rs::writable_paths",
   "src/onboarding.rs::dependency_grant",
   "src/onboarding.rs::render_effective_access_with_forge",
@@ -45,8 +45,8 @@ enforced_by = [
 verified_by = [
   "tests::default_registry_egress_only_when_posture_unset",
   "onboarding::tui::app::tests::the_dependency_choice_names_hosts_only_where_it_opens_them",
-  "onboarding::tests::dependency_cache_variables_are_allowed_only_for_the_store",
-  "sandbox::cache_redirect::tests::every_tool_gets_its_own_directory_in_the_store",
+  "onboarding::tests::the_review_names_the_caches_in_the_plan_and_no_others",
+  "sandbox::cache_redirect::tests::a_cache_that_fails_preflight_is_left_out",
 ]
 guide_sections = ["Capability review"]
 

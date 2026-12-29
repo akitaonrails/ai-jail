@@ -263,6 +263,16 @@ fn apply_child_env(
         crate::config::filtered_child_env(config.env_pass(), &host_env)
     };
 
+    let caches = config.dependency_caches.env();
+    // npm reads its variable in any case, so an inherited one could win.
+    env.retain(|(name, _)| {
+        !caches.iter().any(|entry| {
+            entry
+                .split_once('=')
+                .is_some_and(|(var, _)| var.eq_ignore_ascii_case(name))
+        })
+    });
+    crate::config::apply_env_pass(&mut env, &caches, &host_env);
     if let Some(shim_dir) = codex_ps_shim
         && let Some((_, path)) = env.iter_mut().find(|(key, _)| key == "PATH")
     {
@@ -557,7 +567,6 @@ fn generate_launch_profile(
         .collect();
     let writable_paths = macos_writable_paths(project_dir, config, lockdown);
     let atomic_paths = macos_atomic_write_paths(config);
-    let cache_paths = super::cache_redirect::writable_paths(config);
     let resolved_read_paths = macos_read_paths(config, project_dir);
     crate::config_store::validate_resolved_exposures(
         writable_paths
@@ -622,7 +631,7 @@ fn generate_launch_profile(
     push_codex_control_socket_section(&mut profile, config);
     push_ssh_section(&mut profile, config, ssh_agent.as_deref());
     // Before the file sections, so that their denies win.
-    push_dependency_cache_section(&mut profile, &cache_paths);
+    push_dependency_cache_section(&mut profile, &config.dependency_caches);
     let is_claude = config.has_harness("claude");
     push_file_read_section(
         &mut profile,
@@ -1499,12 +1508,16 @@ fn push_file_read_section(
 /// The jail-owned dependency caches. Unlike a map, these paths are not
 /// resolved, here or to validate them: a link that a jail left in the store
 /// grants nothing and refuses nothing.
-fn push_dependency_cache_section(profile: &mut String, paths: &[PathBuf]) {
-    if paths.is_empty() {
+fn push_dependency_cache_section(
+    profile: &mut String,
+    caches: &super::cache_redirect::CachePlan,
+) {
+    let writable = caches.writable_paths();
+    if writable.is_empty() {
         return;
     }
     profile.push_str("; Jail-owned dependency caches\n");
-    for path in paths {
+    for path in &writable {
         let path = path.to_string_lossy();
         let filter = match path.strip_suffix('*') {
             Some(prefix) => {
@@ -1514,7 +1527,7 @@ fn push_dependency_cache_section(profile: &mut String, paths: &[PathBuf]) {
         };
         profile.push_str(&format!("(allow file-read* file-write* {filter})\n"));
     }
-    push_ancestor_metadata_rules(profile, paths);
+    push_ancestor_metadata_rules(profile, &writable);
     profile.push('\n');
 }
 
@@ -4921,51 +4934,67 @@ mod tests {
         let _data = EnvVarGuard::set("XDG_DATA_HOME", "/nonexistent/data");
         let store = "/nonexistent/data/ai-jail/cache";
         let project = PathBuf::from("/tmp/test-project");
-        let config = Config {
-            env_pass: vec![
-                format!("CARGO_HOME={store}/cargo"),
-                format!("npm_config_cache={store}/npm"),
-                format!("PNPM_HOME={store}/pnpm"),
-                "GOPATH=/elsewhere".into(),
-            ],
-            ..Config::default()
+        let finalized = |config: &Config| {
+            crate::finalize_launch_config(config.clone(), &project, true)
+                .unwrap()
+                .config
         };
         let writes = |config: &Config| -> Vec<String> {
-            generate_sbpl_profile(config, &project)
+            generate_sbpl_profile(&finalized(config), &project)
                 .lines()
-                .filter(|l| l.starts_with("(allow") && l.contains("write"))
-                .filter_map(|l| Some(l.split_once(store)?.1.to_string()))
+                .filter(|l| l.contains("file-write*"))
+                .filter_map(|l| {
+                    let (rule, path) = l.split_once(store)?;
+                    Some(format!("{} {path}", &rule[1..6]))
+                })
                 .collect()
+        };
+        let own = |var: &str| format!("{var}=/elsewhere");
+        let config = Config {
+            env_pass: vec![
+                own("GOCACHE"),
+                own("YARN_GLOBAL_FOLDER"),
+                own("BUN_INSTALL_CACHE_DIR"),
+                own("PIP_CACHE_DIR"),
+                own("UV_CACHE_DIR"),
+                own("DENO_DIR"),
+            ],
+            ..Config::default()
         };
         assert_eq!(
             writes(&config),
             [
-                "/cargo/registry\"))",
-                "/cargo/git\"))",
-                "/cargo/.package-cache\"))",
-                "/cargo/.package-cache-mutate\"))",
-                "/npm\"))",
-                "/pnpm/store\"))",
-                "/pnpm/.tools\"))",
-                "/pnpm/_tmp_[^/]+(/|$)\"))",
+                "allow /cargo/registry\"))",
+                "allow /cargo/git\"))",
+                "allow /cargo/.package-cache\"))",
+                "allow /cargo/.package-cache-mutate\"))",
+                "allow /go/pkg\"))",
+                "allow /npm\"))",
+                "allow /pnpm/store\"))",
+                "allow /pnpm/.tools\"))",
+                "allow /pnpm/_tmp_[^/]+(/|$)\"))",
             ]
         );
 
-        // The user's deny comes later, so it wins.
-        let denied = Config {
-            deny_paths: vec![format!("{store}/npm").into()],
-            ..config.clone()
+        // A deny inside a cache comes later, so it wins. One that covers the
+        // cache leaves no grant to win against.
+        let deny = |path: &str| {
+            let config = Config {
+                deny_paths: vec![format!("{store}/{path}").into()],
+                ..config.clone()
+            };
+            generate_sbpl_profile(&finalized(&config), &project)
         };
-        let profile = generate_sbpl_profile(&denied, &project);
-        let npm = format!("(subpath \"{store}/npm\"))");
+        let allow =
+            format!("(allow file-read* file-write* (subpath \"{store}/npm\"))");
+        let profile = deny("npm/_logs");
         for access in ["file-read*", "file-write*"] {
-            assert!(
-                profile.find(&format!("(deny {access} {npm}"))
-                    > profile
-                        .find(&format!("(allow file-read* file-write* {npm}")),
-                "{access}"
-            );
+            let rule =
+                format!("(deny {access} (subpath \"{store}/npm/_logs\"))");
+            assert!(profile.find(&rule) > profile.find(&allow), "{access}");
         }
+        assert!(profile.contains(&allow));
+        assert!(!deny("npm").contains(&allow));
 
         for off in [
             Config {
@@ -4987,6 +5016,146 @@ mod tests {
         ] {
             assert!(writes(&off).is_empty(), "{off:?}");
         }
+    }
+
+    /// The child's environment, the grants and the access review must agree
+    /// on which caches a launch uses, whatever is in the store and whatever
+    /// the user passes.
+    #[test]
+    fn environment_grants_and_review_follow_one_cache_plan() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("ai-jail-one-plan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = root.join("data/ai-jail/cache");
+        let project = root.join("project");
+        let host_bin = root.join("host/bin");
+        for dir in [
+            &project,
+            &store.join("cargo"),
+            &root.join("other"),
+            &host_bin,
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let _cargo = EnvVarGuard::set("CARGO_HOME", root.join("host"));
+        let _data = EnvVarGuard::set("XDG_DATA_HOME", root.join("data"));
+        let _config = EnvVarGuard::set("XDG_CONFIG_HOME", root.join("xdg"));
+
+        // Skipped by the preflight.
+        let link = |name: &str| {
+            std::os::unix::fs::symlink(root.join("other"), store.join(name))
+                .unwrap()
+        };
+        link("npm");
+        link("cargo/registry");
+        std::fs::write(store.join("go-build"), "").unwrap();
+        // Set by the user: elsewhere, and at the very path of a cache.
+        let deno = format!("DENO_DIR={}", store.join("deno").display());
+        let config = Config {
+            env_pass: vec!["GOPATH=/elsewhere".into(), deno.clone()],
+            ..Config::default()
+        };
+        let config = crate::finalize_launch_config(config, &project, false)
+            .unwrap()
+            .config;
+
+        let mut cmd = Command::new("true");
+        apply_child_env(&mut cmd, &config, None, None);
+        let env = |name: &str| -> Option<String> {
+            let (_, value) = cmd.get_envs().find(|(key, _)| *key == name)?;
+            Some(value?.to_str()?.to_string())
+        };
+        let profile = generate_sbpl_profile(&config, &project);
+        let review = crate::onboarding::render_effective_access(
+            &config,
+            &project,
+            "bash",
+            None,
+            &[],
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        let line = |start: &str| {
+            review.lines().find(|l| l.contains(start)).unwrap_or("")
+        };
+        let caches = line("jail-owned dependency caches");
+        let variables = line("generated variables");
+
+        for (var, dir, used) in [
+            ("PNPM_HOME", "pnpm", true),
+            ("YARN_GLOBAL_FOLDER", "yarn", true),
+            ("BUN_INSTALL_CACHE_DIR", "bun", true),
+            ("PIP_CACHE_DIR", "pip", true),
+            ("UV_CACHE_DIR", "uv", true),
+            ("npm_config_cache", "npm", false),
+            ("CARGO_HOME", "cargo", false),
+            ("GOCACHE", "go-build", false),
+            ("GOPATH", "go", false),
+            ("DENO_DIR", "deno", false),
+        ] {
+            let dir = store.join(dir).display().to_string();
+            // Up to the closing quote or the next component.
+            let names = |text: &str| {
+                text.match_indices(&dir).any(|(at, _)| {
+                    !text[at + dir.len()..].starts_with(char::is_alphanumeric)
+                })
+            };
+            let generated = env(var) == Some(dir.clone()) && var != "DENO_DIR";
+            assert_eq!(generated, used, "{var} in the environment");
+            assert_eq!(names(&profile), used, "{var} in the profile");
+            assert_eq!(names(caches), used, "{var} in {caches}");
+            assert_eq!(variables.contains(var), used, "{var} in {variables}");
+        }
+        // Cargo was not moved, so its host `bin` is not needed on PATH.
+        assert!(!env("PATH").unwrap().contains(host_bin.to_str().unwrap()));
+        assert_eq!(env("GOPATH").as_deref(), Some("/elsewhere"));
+        assert_eq!(env("DENO_DIR"), Some(deno["DENO_DIR=".len()..].into()));
+        for var in ["GOPATH", "DENO_DIR"] {
+            assert!(
+                line(&format!("host environment variable {var} "))
+                    .contains("[ERROR] OPEN"),
+                "{review}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_inherited_npm_cache_counts_in_any_case() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _data = EnvVarGuard::set("XDG_DATA_HOME", "/nonexistent/data");
+        let _host = EnvVarGuard::set("NPM_CONFIG_CACHE", "/nonexistent/npm");
+        let npm = |rw_maps: Vec<PathBuf>| -> Vec<(String, String)> {
+            let config = Config {
+                inherit_env: Some(true),
+                rw_maps,
+                ..Config::default()
+            };
+            let project = Path::new("/tmp/test-project");
+            let config = crate::finalize_launch_config(config, project, true)
+                .unwrap()
+                .config;
+            let mut cmd = Command::new("true");
+            apply_child_env(&mut cmd, &config, None, None);
+            cmd.get_envs()
+                .filter(|(name, _)| {
+                    name.eq_ignore_ascii_case("npm_config_cache")
+                })
+                .filter_map(|(name, value)| {
+                    Some((name.to_str()?.into(), value?.to_str()?.into()))
+                })
+                .collect()
+        };
+        let pair = |name: &str, value: &str| vec![(name.into(), value.into())];
+        let store = "/nonexistent/data/ai-jail/cache/npm";
+        assert_eq!(npm(vec![]), pair("npm_config_cache", store));
+        // Mapping the host's location keeps it.
+        assert_eq!(
+            npm(vec!["/nonexistent/npm".into()]),
+            pair("NPM_CONFIG_CACHE", "/nonexistent/npm")
+        );
     }
 
     #[test]

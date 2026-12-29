@@ -148,17 +148,17 @@ fn nothing_else_in_the_store_is_writable() {
 
 /// A jail can replace a directory it may write to, and one that can write to
 /// `~/.local` can replace the whole store. Neither may decide what a later
-/// launch can reach.
+/// launch can reach: the tool concerned gets no cache there.
 #[test]
 fn a_link_in_the_store_does_not_move_the_grant() {
     require_any_sandbox!();
     for (link, target, kept) in [
-        ("npm", "private", "[go]"),
-        ("cargo/registry", "private", "[go]"),
+        ("npm", "private", "[go cargo]"),
+        ("cargo/registry", "private", "[go npm]"),
         // Nothing there may stop the launch either.
-        ("npm", "../xdg/ai-jail", "[go]"),
-        ("cargo/registry", "../xdg/ai-jail", "[go]"),
-        ("npm", "missing", "[go]"),
+        ("npm", "../xdg/ai-jail", "[go cargo]"),
+        ("cargo/registry", "../xdg/ai-jail", "[go npm]"),
+        ("npm", "missing", "[go cargo]"),
         ("", "private", "[]"),
     ] {
         let label = format!("{link} -> {target}");
@@ -173,7 +173,8 @@ fn a_link_in_the_store_does_not_move_the_grant() {
         std::os::unix::fs::symlink(tree.home().join(target), &link).unwrap();
         let output = tree.run(
             &[],
-            "echo \"[${GOPATH:+go}]\"; \
+            "echo \"[${GOPATH:+go}${npm_config_cache:+ npm}\
+             ${CARGO_HOME:+ cargo}]\"; \
              for dir in \"${npm_config_cache-}\" \"${CARGO_HOME-}/registry\" \
                \"$HOME/private\" \"$HOME/private/npm\"; do \
                cat \"$dir/item\" 2>/dev/null; \
@@ -202,6 +203,23 @@ fn an_explicit_location_wins() {
                && echo \"store is writable\"; true",
         );
         assert_eq!(assert_ok(&output).trim(), "/tmp/go", "{flags:?}");
+    }
+
+    // Even at the path ai-jail would have used, the tool has the access that
+    // the user gave it, not that of the cache.
+    let npm = tree.store().join("npm");
+    std::fs::create_dir_all(&npm).unwrap();
+    let variable = format!("npm_config_cache={}", npm.display());
+    let script = "echo \"$npm_config_cache\"; \
+                  touch \"$npm_config_cache/new\" 2>/dev/null; true";
+    let map = npm.to_str().unwrap();
+    for (flags, writable) in [
+        (vec!["--env", &variable], false),
+        (vec!["--env", &variable, "--rw-map", map], true),
+    ] {
+        let output = tree.run(&flags, script);
+        assert_eq!(assert_ok(&output).trim(), map, "{flags:?}");
+        assert_eq!(npm.join("new").exists(), writable, "{flags:?}");
     }
 
     // The tool goes back to its own directory, with the access of the map.
@@ -293,6 +311,15 @@ fn a_dry_run_names_the_caches_without_creating_them() {
         assert!(stdout.contains(&rule), "{rule}\n{stdout}");
     }
     assert!(!tree.store().exists());
+
+    // A cache that is skipped gets no rule.
+    std::fs::create_dir_all(tree.store()).unwrap();
+    std::os::unix::fs::symlink(tree.home(), tree.store().join("npm")).unwrap();
+    let output = tree.run(&["--dry-run"], "true");
+    let stdout = assert_ok(&output);
+    let store = tree.store().display().to_string();
+    assert!(stdout.contains(&format!("{store}/go/pkg\"")), "{stdout}");
+    assert!(!stdout.contains(&format!("{store}/npm")), "{stdout}");
 }
 
 /// `no_toolchains = false` in a config from before macOS had caches was never
