@@ -146,6 +146,73 @@ fn nothing_else_in_the_store_is_writable() {
     assert_eq!(assert_ok(&output).trim(), "locked");
 }
 
+/// A later jail would run what an earlier one left in these places.
+#[test]
+fn the_store_keeps_dependencies_but_no_programs() {
+    require_any_sandbox!();
+    let tree = Tree::new("programs");
+    let kept = [
+        ("$GOPATH/pkg/mod/golang.org/x", "go/pkg/mod/golang.org/x"),
+        (
+            "$PNPM_HOME/store/v11/links/@/ms",
+            "pnpm/store/v11/links/@/ms",
+        ),
+        ("$npm_config_cache/_cacache", "npm/_cacache"),
+        ("$UV_CACHE_DIR/archive-v0", "uv/archive-v0"),
+        ("$DENO_DIR/npm", "deno/npm"),
+        (
+            "$PNPM_HOME/store/v11/links/@pnpm/error",
+            "pnpm/store/v11/links/@pnpm/error",
+        ),
+    ];
+    let refused = [
+        (
+            "$GOPATH/pkg/mod/golang.org/toolchain@v0.0.1-go1.99.0",
+            "go/pkg/mod/golang.org/toolchain@v0.0.1-go1.99.0",
+        ),
+        ("$npm_config_cache/_npx", "npm/_npx"),
+        ("$PNPM_HOME/.tools", "pnpm/.tools"),
+        (
+            "$PNPM_HOME/package-manager-store",
+            "pnpm/package-manager-store",
+        ),
+        (
+            "$PNPM_HOME/store/v11/links/@/pnpm",
+            "pnpm/store/v11/links/@/pnpm",
+        ),
+        (
+            "$PNPM_HOME/store/v11/links/@pnpm/exe",
+            "pnpm/store/v11/links/@pnpm/exe",
+        ),
+        ("$UV_CACHE_DIR/binaries-v0", "uv/binaries-v0"),
+    ];
+    let make = |dirs: &[(&str, &str)]| -> String {
+        dirs.iter()
+            .map(|(dir, _)| format!("mkdir -p \"{dir}\" 2>/dev/null; "))
+            .collect()
+    };
+    // For one session, a tool can still be sent elsewhere.
+    let script = format!(
+        "{}{}npm_config_cache=\"$TMPDIR/npm\"; \
+         mkdir -p \"$npm_config_cache/_npx\" && echo ok",
+        make(&kept),
+        make(&refused)
+    );
+    assert_eq!(assert_ok(&tree.run(&[], &script)).trim(), "ok");
+    let store = tree.store();
+    for (_, dir) in kept {
+        assert!(store.join(dir).is_dir(), "{dir}");
+    }
+
+    // Making the store writable for another reason does not let them in.
+    let script = format!("{} mkdir \"$PNPM_HOME/new\"", make(&refused));
+    let map = ["--rw-map", store.to_str().unwrap()];
+    assert_ok(&tree.run(&map, &script));
+    for (_, dir) in refused {
+        assert!(!store.join(dir).exists(), "{dir}");
+    }
+}
+
 /// A jail can replace a directory it may write to, and one that can write to
 /// `~/.local` can replace the whole store. Neither may decide what a later
 /// launch can reach: the tool concerned gets no cache there.

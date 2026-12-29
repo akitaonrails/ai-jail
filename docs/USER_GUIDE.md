@@ -156,9 +156,10 @@ passthrough. `--lockdown` disables it too.
 On macOS, `Dependency tools and download hosts` is called
 `Dependency tools and caches`, because it opens no hosts there. ai-jail points
 each package manager at the jail-owned cache with its own variable, such as
-`GOPATH` or `npm_config_cache`. Downloading needs a separate network choice,
-also with `--toolchains`. On both platforms, use `--no-toolchains` or set
-`no_toolchains = true` to turn the choice off. See
+`GOPATH` or `npm_config_cache`. The cache keeps dependencies, but not some
+programs, such as `npx` packages and Go toolchains. Downloading needs a
+separate network choice, also with `--toolchains`. On both platforms, use
+`--no-toolchains` or set `no_toolchains = true` to turn the choice off. See
 [Dev toolchains](../README.md#dev-toolchains) for the tools covered.
 
 Every configurable detail also includes `Use when`, with a concrete example of

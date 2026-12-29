@@ -39,6 +39,7 @@ enforced_by = [
   "src/sandbox/mod.rs::toolchains_apply",
   "src/sandbox/cache_redirect.rs::plan",
   "src/sandbox/cache_redirect.rs::writable_paths",
+  "src/sandbox/cache_redirect.rs::program_paths",
   "src/onboarding.rs::dependency_grant",
   "src/onboarding.rs::render_effective_access_with_forge",
 ]
@@ -47,6 +48,7 @@ verified_by = [
   "onboarding::tui::app::tests::the_dependency_choice_names_hosts_only_where_it_opens_them",
   "onboarding::tests::the_review_names_the_caches_in_the_plan_and_no_others",
   "sandbox::cache_redirect::tests::a_cache_that_fails_preflight_is_left_out",
+  "sandbox::cache_redirect::tests::programs_are_not_dependency_data",
 ]
 guide_sections = ["Capability review"]
 

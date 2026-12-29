@@ -610,6 +610,20 @@ home ai-jail sets the variable each tool reads instead: `CARGO_HOME`, `GOPATH`,
   config and credentials are not writable there, nor are the directories for
   installed programs: use `cargo install --root`, or set `GOBIN` for
   `go install`.
+- Some programs that a tool downloads and runs itself are not kept, because
+  later jails would run them too: `npx` packages, the Go toolchain that a
+  `go.mod` asks for, the pnpm version that a project pins, and the formatter of
+  `uv format`. Others are, such as the environments of `uv run --with`. Mapping
+  the store with `--rw-map` does not change this.
+- `npx <package>`, `npm create`, `uv format` and a newer Go therefore fail. To
+  use one for a session, point the tool's variable at `$TMPDIR` inside the jail,
+  as in `npm_config_cache=$TMPDIR/npm npx <package>`. npm's advice to run
+  `sudo chown` does not apply.
+- Where a project pins another pnpm version, pnpm 11 and later warn and use the
+  installed one: ai-jail sets `pnpm_config_pm_on_fail=warn`, unless you pass
+  your own value with `--env`. This also applies to a project that is set to
+  Yarn or tells pnpm to refuse. For pnpm 10, set
+  `npm_config_manage_package_manager_versions=false`.
 - The network stays as it was: without `--network` or `--allow-host`, nothing
   can be downloaded.
 - Cargo reads credentials only from the store, so mapping
@@ -625,6 +639,8 @@ home ai-jail sets the variable each tool reads instead: `CARGO_HOME`, `GOPATH`,
   `--macos-trustd`. uv needs `--macos-host-ipc`.
 - Yarn 2+ ignores the proxy that filtered egress relies on, so its downloads
   need `--network`.
+- pnpm 12 also keeps locks in `/tmp`, which the jail does not share. Create
+  `/tmp/pnpm-store-operation-locks-$(id -u)` and pass it with `--rw-map`.
 
 When toolchains are enabled and the network posture is otherwise unset (no
 `--network`, no `--no-network`, not `--lockdown`, not a browser launch),

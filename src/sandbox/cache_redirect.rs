@@ -14,9 +14,9 @@ use std::path::{Path, PathBuf};
 
 /// Each tool's variable, its directory in the store, what it uses under
 /// `$HOME` without the variable, where the downloads sit below that, and what
-/// it may write in the store, where a trailing `*` stands for any ending.
+/// it may write in the store, where `*` stands for any part of a name.
 /// Nothing else there is writable: Cargo's settings or a `bin`, for example,
-/// would carry over to every later jail.
+/// would carry over to every later jail. [`PROGRAMS`] narrows this further.
 ///
 /// All of them are set, whether or not the host has the tool's directory: on
 /// Linux a tool without a cache map can still write to the private home, on
@@ -57,9 +57,32 @@ const ALL: &[&str] = &[""];
 const CARGO_WRITES: &[&str] =
     &["registry", "git", ".package-cache", ".package-cache-mutate"];
 
-/// pnpm 10 keeps the version that a project pins in `.tools`; pnpm 11 keeps
-/// it in the store.
-const PNPM_WRITES: &[&str] = &["store", ".tools", "_tmp_*"];
+/// The packages, and where pnpm tests for hard links.
+const PNPM_WRITES: &[&str] = &["store", "_tmp_*"];
+
+/// Programs that a tool downloads and later runs by itself: packages for
+/// `npx`, the Go toolchain a `go.mod` asks for, the version a project pins
+/// (`.tools` in pnpm 10, `links` in 11, `package-manager-store` in 12) and the
+/// formatter of `uv format`. A later jail would run whatever an earlier one
+/// left there, so not even a map of the store makes them writable.
+///
+/// Not every program can be told apart: uv keeps the environments of
+/// `uv run --with`, and Go what `go run` builds, among their other files.
+const PROGRAMS: &[(&str, &str)] = &[
+    ("GOPATH", "pkg/mod/golang.org/toolchain@*"),
+    ("npm_config_cache", "_npx"),
+    ("PNPM_HOME", ".tools"),
+    ("PNPM_HOME", "package-manager-store"),
+    ("PNPM_HOME", "store/v*/links/@/pnpm"),
+    ("PNPM_HOME", "store/v*/links/@pnpm/exe"),
+    ("UV_CACHE_DIR", "binaries-v*"),
+];
+
+/// What else to set for a tool that uses its cache in the store. pnpm 11 and
+/// later would download the version a project pins, and pnpm 11 can hang when
+/// it cannot: let it warn and use the installed one.
+const SETTINGS: &[(&str, &str, &str)] =
+    &[("PNPM_HOME", "pnpm_config_pm_on_fail", "warn")];
 
 /// The caches that this launch uses: every tool's that [`plan`] checked and
 /// found usable, and no other. The child's environment, the Seatbelt grants
@@ -68,6 +91,7 @@ const PNPM_WRITES: &[&str] = &["store", ".tools", "_tmp_*"];
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct CachePlan {
     caches: Vec<Cache>,
+    settings: Vec<(&'static str, &'static str)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,19 +107,39 @@ impl CachePlan {
         self.caches.iter().map(|cache| cache.var)
     }
 
-    /// These variables, as `--env` entries.
+    /// The other variables this launch sets, with their values.
+    pub(crate) fn settings(&self) -> &[(&'static str, &'static str)] {
+        &self.settings
+    }
+
+    /// All of these variables, as `--env` entries.
     #[cfg(any(target_os = "macos", test))]
     pub(crate) fn env(&self) -> Vec<String> {
-        self.caches
+        let caches = self
+            .caches
             .iter()
-            .map(|cache| format!("{}={}", cache.var, cache.dir.display()))
-            .collect()
+            .map(|cache| format!("{}={}", cache.var, cache.dir.display()));
+        let settings = self.settings.iter().map(|(k, v)| format!("{k}={v}"));
+        caches.chain(settings).collect()
     }
 
     /// What the tools may write. A link in the store is not resolved, so one
     /// that another jail leaves there cannot move the grant.
     pub(crate) fn writable_paths(&self) -> Vec<PathBuf> {
         self.caches.iter().flat_map(Cache::writable_paths).collect()
+    }
+
+    /// What stays read-only, also within [`Self::writable_paths`].
+    pub(crate) fn program_paths(&self) -> Vec<PathBuf> {
+        self.caches
+            .iter()
+            .flat_map(|cache| {
+                PROGRAMS
+                    .iter()
+                    .filter(|(var, _)| *var == cache.var)
+                    .map(|(_, path)| cache.dir.join(path))
+            })
+            .collect()
     }
 }
 
@@ -179,7 +223,15 @@ pub(crate) fn plan_in(
             .writable_paths()
             .any(|path| closed.iter().any(|dir| path.starts_with(dir)))
     });
-    CachePlan { caches }
+    let settings = SETTINGS
+        .iter()
+        .filter(|(var, name, _)| {
+            caches.iter().any(|cache| cache.var == *var)
+                && !is_passed(config, name)
+        })
+        .map(|&(_, name, value)| (name, value))
+        .collect();
+    CachePlan { caches, settings }
 }
 
 /// What the user makes read-only or denies, as the profile will: with globs
@@ -360,7 +412,7 @@ mod tests {
     #[test]
     fn every_tool_gets_its_own_directory_in_the_store() {
         let entries = planned(&Config::default()).env();
-        assert_eq!(entries.len(), CACHE_REDIRECTS.len());
+        assert_eq!(entries.len(), CACHE_REDIRECTS.len() + SETTINGS.len());
         assert!(entries.contains(&format!("CARGO_HOME={ROOT}/cargo")));
         assert!(entries.contains(&format!("npm_config_cache={ROOT}/npm")));
         let values: std::collections::HashSet<_> = entries
@@ -393,10 +445,11 @@ mod tests {
                 "DENO_DIR"
             ])
         );
-        let paths = plan.writable_paths();
-        for own in ["go-build", "uv", "npm", "deno"] {
-            let own = Path::new(ROOT).join(own);
-            assert!(!paths.iter().any(|path| path.starts_with(&own)));
+        for paths in [plan.writable_paths(), plan.program_paths()] {
+            for own in ["go-build", "uv", "npm", "deno"] {
+                let own = Path::new(ROOT).join(own);
+                assert!(!paths.iter().any(|path| path.starts_with(&own)));
+            }
         }
     }
 
@@ -430,10 +483,11 @@ mod tests {
         assert!(store.join("go").is_dir());
         assert_eq!(dry, plan);
         assert_eq!(plan.names().collect::<Vec<_>>(), all_but(&skipped));
-        let paths = plan.writable_paths();
-        for dir in ["npm", "cargo", "pnpm", "uv"] {
-            let dir = store.join(dir);
-            assert!(!paths.iter().any(|path| path.starts_with(&dir)));
+        for paths in [plan.writable_paths(), plan.program_paths()] {
+            for dir in ["npm", "cargo", "pnpm", "uv"] {
+                let dir = store.join(dir);
+                assert!(!paths.iter().any(|path| path.starts_with(&dir)));
+            }
         }
 
         // A link in place of the whole store leaves nothing.
@@ -476,6 +530,31 @@ mod tests {
         };
         assert_eq!(names(mask), all_but(&["UV_CACHE_DIR", "PIP_CACHE_DIR"]));
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn pnpm_is_told_to_use_the_installed_version() {
+        let warn = ("pnpm_config_pm_on_fail", "warn");
+        assert_eq!(planned(&Config::default()).settings(), [warn]);
+        // Not when the user decides, or when pnpm has no cache here.
+        for own in ["pnpm_config_pm_on_fail=error", "PNPM_HOME=/elsewhere"] {
+            let config = Config {
+                env_pass: vec![own.into()],
+                ..Config::default()
+            };
+            assert!(planned(&config).settings().is_empty(), "{own}");
+        }
+    }
+
+    #[test]
+    fn programs_are_not_dependency_data() {
+        let plan = planned(&Config::default());
+        assert_eq!(plan.program_paths().len(), PROGRAMS.len());
+        let writable = plan.writable_paths();
+        for never in ["pnpm/.tools", "pnpm/package-manager-store", "go/bin"] {
+            let never = Path::new(ROOT).join(never);
+            assert!(!writable.iter().any(|dir| never.starts_with(dir)));
+        }
     }
 
     #[test]

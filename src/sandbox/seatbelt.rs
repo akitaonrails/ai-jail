@@ -650,6 +650,7 @@ fn generate_launch_profile(
         &write_deny_paths,
         is_claude,
     );
+    push_cached_program_denies(&mut profile, &config.dependency_caches);
     push_docker_section(&mut profile, docker_socket.as_deref());
     // These must follow all write grants, including the optional Docker socket
     // rule emitted above, because SBPL uses last-match-wins semantics.
@@ -1518,17 +1519,33 @@ fn push_dependency_cache_section(
     }
     profile.push_str("; Jail-owned dependency caches\n");
     for path in &writable {
-        let path = path.to_string_lossy();
-        let filter = match path.strip_suffix('*') {
-            Some(prefix) => {
-                sbpl_regex(&format!("^{}[^/]+(/|$)", sbpl_regex_escape(prefix)))
-            }
-            None => format!("(subpath \"{}\")", sbpl_escape(&path)),
-        };
+        let filter = cache_filter(path);
         profile.push_str(&format!("(allow file-read* file-write* {filter})\n"));
     }
     push_ancestor_metadata_rules(profile, &writable);
     profile.push('\n');
+}
+
+/// Keep programs out of the caches, also where a broader rule makes the store
+/// writable.
+fn push_cached_program_denies(
+    profile: &mut String,
+    caches: &super::cache_redirect::CachePlan,
+) {
+    for path in caches.program_paths() {
+        let filter = cache_filter(&path);
+        profile.push_str(&format!("(deny file-write* {filter})\n"));
+    }
+}
+
+/// A path in the dependency caches, where `*` stands for any part of a name.
+fn cache_filter(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    if !path.contains('*') {
+        return format!("(subpath \"{}\")", sbpl_escape(&path));
+    }
+    let parts: Vec<_> = path.split('*').map(sbpl_regex_escape).collect();
+    sbpl_regex(&format!("^{}(/|$)", parts.join("[^/]*")))
 }
 
 fn push_file_write_section(
@@ -4971,8 +4988,13 @@ mod tests {
                 "allow /go/pkg\"))",
                 "allow /npm\"))",
                 "allow /pnpm/store\"))",
-                "allow /pnpm/.tools\"))",
-                "allow /pnpm/_tmp_[^/]+(/|$)\"))",
+                "allow /pnpm/_tmp_[^/]*(/|$)\"))",
+                "deny  /go/pkg/mod/golang\\\\.org/toolchain@[^/]*(/|$)\"))",
+                "deny  /npm/_npx\"))",
+                "deny  /pnpm/.tools\"))",
+                "deny  /pnpm/package-manager-store\"))",
+                "deny  /pnpm/store/v[^/]*/links/@/pnpm(/|$)\"))",
+                "deny  /pnpm/store/v[^/]*/links/@pnpm/exe(/|$)\"))",
             ]
         );
 
@@ -4995,6 +5017,17 @@ mod tests {
         }
         assert!(profile.contains(&allow));
         assert!(!deny("npm").contains(&allow));
+
+        // A map that makes the store writable does not let programs in.
+        let mapped = Config {
+            rw_maps: vec![store.into()],
+            ..config.clone()
+        };
+        let profile = generate_sbpl_profile(&finalized(&mapped), &project);
+        let map = format!("(allow file-write* (subpath \"{store}\"))");
+        let npx = format!("(deny file-write* (subpath \"{store}/npm/_npx\"))");
+        assert!(profile.contains(&map), "{profile}");
+        assert!(profile.find(&npx) > profile.find(&map));
 
         for off in [
             Config {
@@ -5111,6 +5144,12 @@ mod tests {
         }
         // Cargo was not moved, so its host `bin` is not needed on PATH.
         assert!(!env("PATH").unwrap().contains(host_bin.to_str().unwrap()));
+        assert_eq!(env("pnpm_config_pm_on_fail").as_deref(), Some("warn"));
+        assert!(
+            line("generated variable pnpm_config_pm_on_fail=warn")
+                .contains("[WARN] ALLOWED"),
+            "{review}"
+        );
         assert_eq!(env("GOPATH").as_deref(), Some("/elsewhere"));
         assert_eq!(env("DENO_DIR"), Some(deno["DENO_DIR=".len()..].into()));
         for var in ["GOPATH", "DENO_DIR"] {
