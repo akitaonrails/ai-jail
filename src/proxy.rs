@@ -1248,6 +1248,12 @@ pub(crate) fn split_allow_entry(
 ) -> Result<(&str, Option<u16>), String> {
     let refuse =
         |why: &str| Err(format!("invalid allowlist entry {entry:?}: {why}"));
+    if entry.contains('*') {
+        return refuse(
+            "wildcards are unsupported; name the intended hosts explicitly. \
+             A parent hostname also matches its subdomains",
+        );
+    }
     let parse_port = |text: &str| match text.parse::<u16>() {
         Ok(0) | Err(_) => None,
         Ok(port) => Some(port),
@@ -2491,6 +2497,36 @@ mod tests {
             validate_allowlist(&entries(&["github.com", "github.com:2a"]))
                 .unwrap_err();
         assert!(err.contains("github.com:2a"), "{err}");
+    }
+
+    #[test]
+    fn a_wildcard_allow_entry_is_refused_instead_of_matching_nothing() {
+        for entry in [
+            "*",
+            "*:443",
+            "*.example.com",
+            "*.example.com:8443",
+            "*.",
+            "api*.example.com",
+        ] {
+            let err = validate_allowlist(&entries(&["example.org", entry]))
+                .unwrap_err();
+            assert!(err.contains(entry), "{entry}: {err}");
+            assert!(err.contains("wildcards are unsupported"), "{err}");
+            assert!(
+                err.contains("name the intended hosts explicitly"),
+                "{err}"
+            );
+        }
+        assert!(
+            validate_allowlist(&entries(&[
+                "example.com",
+                "example.com:22",
+                "93.184.216.34",
+                "[2606:4700::1111]:443",
+            ]))
+            .is_ok()
+        );
     }
 
     #[test]

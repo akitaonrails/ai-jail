@@ -3402,6 +3402,23 @@ mod tests {
     }
 
     #[test]
+    fn network_config_rejects_wildcards_in_both_host_lists() {
+        for config in [
+            Config {
+                allow_hosts: vec!["*.example.com".into()],
+                ..Config::default()
+            },
+            Config {
+                allow_private_hosts: vec!["*.example.com".into()],
+                ..Config::default()
+            },
+        ] {
+            let error = validate_network_flags(&config).unwrap_err();
+            assert!(error.contains("wildcards are unsupported"), "{error}");
+        }
+    }
+
+    #[test]
     fn network_and_allow_host_contradiction_hard_errors() {
         let config = Config {
             network: Some(true),

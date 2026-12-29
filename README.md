@@ -315,7 +315,8 @@ entry matches the host itself and its subdomains, on ports 443 and 80. Any
 other port has to be named in the entry, and then only that port opens:
 `github.com:22` for SSH, `[2001:db8::1]:8443` for an IPv6 address (the
 brackets keep its colons from being read as a port). An entry ai-jail cannot
-read refuses the launch. The interactive prompt (`--prompt-hosts`) only ever
+read refuses the launch. Both public and private host lists reject wildcards
+such as `*` and `*.example.com`. Use explicit hostnames. The interactive prompt (`--prompt-hosts`) only ever
 opens 443 and 80. On Linux the fence is a
 private network namespace whose only reachable endpoint is an in-sandbox
 bridge; on macOS it is a seatbelt endpoint rule allowing outbound only to
