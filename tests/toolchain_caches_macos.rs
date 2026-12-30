@@ -413,7 +413,7 @@ fn package_managers_keep_their_own_settings() {
     let tree = Tree::new("policy");
     // Names and values, except for the directory that every launch gets.
     let env = |flags: &[&str]| -> Vec<String> {
-        let output = tree.run(flags, "env | grep -v ^TMPDIR= | sort");
+        let output = tree.run(flags, "env | grep -v ^TMPDIR=");
         let env = assert_ok(&output);
         env.lines().map(String::from).collect()
     };
@@ -422,11 +422,12 @@ fn package_managers_keep_their_own_settings() {
     let changed: Vec<_> =
         without.iter().filter(|line| !with.contains(line)).collect();
     assert!(changed.is_empty(), "{changed:?}");
-    let added: Vec<_> = with
+    let mut added: Vec<_> = with
         .iter()
         .filter(|line| !without.contains(line))
         .map(|line| line.split_once('=').unwrap().0)
         .collect();
+    added.sort_unstable();
     assert_eq!(
         added,
         [
