@@ -93,7 +93,6 @@ const DOWNLOADS: &[(&str, &str)] = &[
     ("$GOPATH/pkg/mod", "go/pkg/mod"),
     ("$GOCACHE", "go-build"),
     ("$npm_config_cache", "npm"),
-    ("$PNPM_HOME/store", "pnpm/store"),
     ("$YARN_GLOBAL_FOLDER", "yarn"),
     ("$BUN_INSTALL_CACHE_DIR", "bun"),
     ("$PIP_CACHE_DIR", "pip"),
@@ -138,7 +137,7 @@ fn nothing_else_in_the_store_is_writable() {
          for file in \"$CARGO_HOME/config.toml\" \
            \"$CARGO_HOME/credentials.toml\" \"$GOPATH/item\" \"$store/item\"; \
          do (echo x > \"$file\") 2>/dev/null && echo \"$file\"; done; \
-         for dir in \"$CARGO_HOME/bin\" \"$GOPATH/bin\" \"$PNPM_HOME/bin\" \"$store/other\"; \
+         for dir in \"$CARGO_HOME/bin\" \"$GOPATH/bin\" \"$store/other\"; \
          do mkdir \"$dir\" 2>/dev/null && echo \"$dir\"; done; \
          mv \"$CARGO_HOME\" \"$store/npm/cargo\" 2>/dev/null && echo moved; \
          : > \"$CARGO_HOME/.package-cache\" && echo locked",
@@ -153,17 +152,9 @@ fn the_store_keeps_dependencies_but_no_programs() {
     let tree = Tree::new("programs");
     let kept = [
         ("$GOPATH/pkg/mod/golang.org/x", "go/pkg/mod/golang.org/x"),
-        (
-            "$PNPM_HOME/store/v11/links/@/ms",
-            "pnpm/store/v11/links/@/ms",
-        ),
         ("$npm_config_cache/_cacache", "npm/_cacache"),
         ("$UV_CACHE_DIR/archive-v0", "uv/archive-v0"),
         ("$DENO_DIR/npm", "deno/npm"),
-        (
-            "$PNPM_HOME/store/v11/links/@pnpm/error",
-            "pnpm/store/v11/links/@pnpm/error",
-        ),
     ];
     let refused = [
         (
@@ -171,19 +162,6 @@ fn the_store_keeps_dependencies_but_no_programs() {
             "go/pkg/mod/golang.org/toolchain@v0.0.1-go1.99.0",
         ),
         ("$npm_config_cache/_npx", "npm/_npx"),
-        ("$PNPM_HOME/.tools", "pnpm/.tools"),
-        (
-            "$PNPM_HOME/package-manager-store",
-            "pnpm/package-manager-store",
-        ),
-        (
-            "$PNPM_HOME/store/v11/links/@/pnpm",
-            "pnpm/store/v11/links/@/pnpm",
-        ),
-        (
-            "$PNPM_HOME/store/v11/links/@pnpm/exe",
-            "pnpm/store/v11/links/@pnpm/exe",
-        ),
         ("$UV_CACHE_DIR/binaries-v0", "uv/binaries-v0"),
     ];
     let make = |dirs: &[(&str, &str)]| -> String {
@@ -205,7 +183,7 @@ fn the_store_keeps_dependencies_but_no_programs() {
     }
 
     // Making the store writable for another reason does not let them in.
-    let script = format!("{} mkdir \"$PNPM_HOME/new\"", make(&refused));
+    let script = format!("{} mkdir \"$CARGO_HOME/new\"", make(&refused));
     let map = ["--rw-map", store.to_str().unwrap()];
     assert_ok(&tree.run(&map, &script));
     for (_, dir) in refused {
@@ -299,6 +277,41 @@ fn an_explicit_location_wins() {
         assert_eq!(assert_ok(&output).trim(), "[]\nhost", "{flag}");
         assert_eq!(npm.join("new").exists(), writable, "{flag}");
     }
+}
+
+/// ai-jail says where a cache is. Which package manager runs, at which
+/// version, and what happens when it does not match stay with the project.
+#[test]
+fn package_managers_keep_their_own_settings() {
+    require_any_sandbox!();
+    let tree = Tree::new("policy");
+    let names = |flags: &[&str]| -> Vec<String> {
+        let output = tree.run(flags, "env | cut -d= -f1 | sort");
+        let names = assert_ok(&output);
+        names.lines().map(String::from).collect()
+    };
+    let without = names(&["--no-toolchains"]);
+    let mut added = names(&[]);
+    added.retain(|name| !without.contains(name));
+    assert_eq!(
+        added,
+        [
+            "BUN_INSTALL_CACHE_DIR",
+            "CARGO_HOME",
+            "DENO_DIR",
+            "GOCACHE",
+            "GOPATH",
+            "PIP_CACHE_DIR",
+            "UV_CACHE_DIR",
+            "YARN_GLOBAL_FOLDER",
+            "npm_config_cache",
+        ]
+    );
+
+    let script = "echo \"[${PNPM_HOME-}] [${pnpm_config_pm_on_fail-}]\"";
+    assert_eq!(assert_ok(&tree.run(&[], script)).trim(), "[] []");
+    let own = ["--env", "pnpm_config_pm_on_fail=error"];
+    assert_eq!(assert_ok(&tree.run(&own, script)).trim(), "[] [error]");
 }
 
 #[test]

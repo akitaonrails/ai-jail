@@ -4987,14 +4987,8 @@ mod tests {
                 "allow /cargo/.package-cache-mutate\"))",
                 "allow /go/pkg\"))",
                 "allow /npm\"))",
-                "allow /pnpm/store\"))",
-                "allow /pnpm/_tmp_[^/]*(/|$)\"))",
                 "deny  /go/pkg/mod/golang\\\\.org/toolchain@[^/]*(/|$)\"))",
                 "deny  /npm/_npx\"))",
-                "deny  /pnpm/.tools\"))",
-                "deny  /pnpm/package-manager-store\"))",
-                "deny  /pnpm/store/v[^/]*/links/@/pnpm(/|$)\"))",
-                "deny  /pnpm/store/v[^/]*/links/@pnpm/exe(/|$)\"))",
             ]
         );
 
@@ -5118,7 +5112,6 @@ mod tests {
         let variables = line("generated variables");
 
         for (var, dir, used) in [
-            ("PNPM_HOME", "pnpm", true),
             ("YARN_GLOBAL_FOLDER", "yarn", true),
             ("BUN_INSTALL_CACHE_DIR", "bun", true),
             ("PIP_CACHE_DIR", "pip", true),
@@ -5144,12 +5137,6 @@ mod tests {
         }
         // Cargo was not moved, so its host `bin` is not needed on PATH.
         assert!(!env("PATH").unwrap().contains(host_bin.to_str().unwrap()));
-        assert_eq!(env("pnpm_config_pm_on_fail").as_deref(), Some("warn"));
-        assert!(
-            line("generated variable pnpm_config_pm_on_fail=warn")
-                .contains("[WARN] ALLOWED"),
-            "{review}"
-        );
         assert_eq!(env("GOPATH").as_deref(), Some("/elsewhere"));
         assert_eq!(env("DENO_DIR"), Some(deno["DENO_DIR=".len()..].into()));
         for var in ["GOPATH", "DENO_DIR"] {

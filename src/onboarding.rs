@@ -3066,9 +3066,6 @@ pub(crate) fn render_effective_access_with_forge(
         };
         lines.push(format!("- [WARN] ALLOWED: jail-owned dependency caches {writable}; read and write{except}; downloads are kept for later jails; readable data can leave through allowed network access"));
         lines.push(format!("- [WARN] ALLOWED: generated variables {}; they point only to the jail-owned dependency cache, where package managers keep downloads instead of in the host cache", cache_names.join(", ")));
-        for (name, value) in config.dependency_caches.settings() {
-            lines.push(format!("- [WARN] ALLOWED: generated variable {name}={value}; pnpm warns and uses the installed version where a project asks for another version or package manager, even if the project tells it to refuse"));
-        }
     }
     if !config.allow_hosts.is_empty() {
         lines.push(format!("- [WARN] ALLOWED: public hosts {}; filtered TCP connections; named hosts and subdomains with private/loopback resolution blocked; services can receive readable jail data", config.allow_hosts.iter().map(|v| escape_control_bytes(v)).collect::<Vec<_>>().join(", ")));
@@ -3143,13 +3140,7 @@ pub(crate) fn render_effective_access_with_forge(
         names.sort();
         names.dedup();
         let mut all = names.clone();
-        let settings = config.dependency_caches.settings().iter();
-        all.extend(
-            cache_names
-                .iter()
-                .chain(settings.map(|(name, _)| name))
-                .map(|name| name.to_string()),
-        );
+        all.extend(cache_names.iter().map(|name| name.to_string()));
         all.sort();
         lines.push(format!("Environment names: {}", all.join(", ")));
         for name in names {
@@ -3424,7 +3415,6 @@ mod tests {
                 "CARGO_HOME",
                 "GOCACHE",
                 "npm_config_cache",
-                "PNPM_HOME",
                 "YARN_GLOBAL_FOLDER",
                 "BUN_INSTALL_CACHE_DIR",
                 "PIP_CACHE_DIR",

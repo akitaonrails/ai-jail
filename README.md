@@ -602,7 +602,7 @@ Linux it is mounted at each tool's usual path:
 
 macOS cannot mount the store at another path (issue #148), so under the private
 home ai-jail sets the variable each tool reads instead: `CARGO_HOME`, `GOPATH`,
-`GOCACHE`, `npm_config_cache`, `PNPM_HOME`, `YARN_GLOBAL_FOLDER` (Yarn 2+),
+`GOCACHE`, `npm_config_cache`, `YARN_GLOBAL_FOLDER` (Yarn 2+),
 `BUN_INSTALL_CACHE_DIR`, `PIP_CACHE_DIR`, `UV_CACHE_DIR`, and `DENO_DIR`.
 
 - `~/.cargo/bin` and `~/.rustup` are read-only, as on Linux.
@@ -612,18 +612,15 @@ home ai-jail sets the variable each tool reads instead: `CARGO_HOME`, `GOPATH`,
   `go install`.
 - Some programs that a tool downloads and runs itself are not kept, because
   later jails would run them too: `npx` packages, the Go toolchain that a
-  `go.mod` asks for, the pnpm version that a project pins, and the formatter of
-  `uv format`. Others are, such as the environments of `uv run --with`. Mapping
-  the store with `--rw-map` does not change this.
+  `go.mod` asks for, and the formatter of `uv format`. Others are, such as the
+  environments of `uv run --with`. Mapping the store with `--rw-map` does not
+  change this.
 - `npx <package>`, `npm create`, `uv format` and a newer Go therefore fail. To
   use one for a session, point the tool's variable at `$TMPDIR` inside the jail,
   as in `npm_config_cache=$TMPDIR/npm npx <package>`. npm's advice to run
   `sudo chown` does not apply.
-- Where a project pins another pnpm version, pnpm 11 and later warn and use the
-  installed one: ai-jail sets `pnpm_config_pm_on_fail=warn`, unless you pass
-  your own value with `--env`. This also applies to a project that is set to
-  Yarn or tells pnpm to refuse. For pnpm 10, set
-  `npm_config_manage_package_manager_versions=false`.
+- pnpm is left as it is: it keeps its store in the project (`.pnpm-store`), and
+  the version a project pins, or refuses to run without, stays its own choice.
 - The network stays as it was: without `--network` or `--allow-host`, nothing
   can be downloaded.
 - Cargo reads credentials only from the store, so mapping
@@ -634,13 +631,11 @@ home ai-jail sets the variable each tool reads instead: `CARGO_HOME`, `GOPATH`,
   the directory where it keeps its downloads. ai-jail then adds no access for
   it. It also leaves out a cache that you deny or make read-only, and one that
   has a link where the tool would write.
-- Maven and Gradle are not covered.
+- Maven and Gradle are not covered either.
 - Go and pip check certificates through macOS, so their downloads also need
   `--macos-trustd`. uv needs `--macos-host-ipc`.
 - Yarn 2+ ignores the proxy that filtered egress relies on, so its downloads
   need `--network`.
-- pnpm 12 also keeps locks in `/tmp`, which the jail does not share. Create
-  `/tmp/pnpm-store-operation-locks-$(id -u)` and pass it with `--rw-map`.
 
 When toolchains are enabled and the network posture is otherwise unset (no
 `--network`, no `--no-network`, not `--lockdown`, not a browser launch),
