@@ -4709,6 +4709,55 @@ mod tests {
         assert_eq!(filter, "(regex \"^/a\\\"b\\\\\\\\c\\\\.d\\ne$\")");
     }
 
+    /// Unusual project paths still give a profile that parses, and none of
+    /// them turns into `(allow default)`. The `sbpl` crate reads the profile
+    /// back as Seatbelt does: `#"..."` has no escapes, `\xNN` is a byte.
+    #[test]
+    fn sbpl_profile_parses_for_unusual_project_paths() {
+        let _env = ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir()
+            .join(format!("ai-jail-seatbelt-readback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for name in [
+            "plain",
+            "quote\"name",
+            "new\nline\ttab",
+            "dot.dir(x)+[y]",
+            "c0\u{1}\u{1b}\u{7f}",
+            "inj\") (allow default) (\"",
+        ] {
+            let project = root.join(name);
+            std::fs::create_dir_all(project.join(".git/hooks")).unwrap();
+            for config in [
+                Config::default(),
+                Config {
+                    protect_git_metadata: Some(true),
+                    rw_maps: vec![project.join("rw")],
+                    deny_paths: vec![PathBuf::from(".env")],
+                    ..Config::default()
+                },
+            ] {
+                let profile = generate_sbpl_profile(&config, &project);
+                // Errors only: on macOS the ancestors of `/var` paths repeat
+                // some metadata rules, which sbpl warns about and which do no harm.
+                let errors: Vec<_> = sbpl::check(
+                    &profile,
+                    &sbpl::lint::LintOptions::default().without_info(),
+                )
+                .into_iter()
+                .filter(|d| d.severity == sbpl::Severity::Error)
+                .collect();
+                assert_eq!(errors, [], "{name:?}:\n{profile}");
+                let analysis = sbpl::ops::analyze(&sbpl::parse(&profile));
+                assert!(
+                    !analysis.has_rule(sbpl::ops::Effect::Allow, true),
+                    "{name:?}:\n{profile}"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn atomic_paths_gets_bounded_atomic_write_rules() {
         let _env = ENV_LOCK.lock().unwrap();
