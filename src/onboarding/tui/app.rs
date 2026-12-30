@@ -803,7 +803,7 @@ impl<'a> App<'a> {
             }
             CapabilityId::Dependencies if !crate::sandbox::REGISTRY_EGRESS => {
                 format!(
-                    "Allows\n{} and its child processes can use development tools and persistent jail-only caches.\n\nNot included\nNo download host opens. Allow one by name, or open the network, to download dependencies.\n\nStill private\nYour real host dependency caches are not shared.\n\nRisk\nDownloaded packages run inside the jail.\n\n{saved}",
+                    "Allows\n{} and its child processes can use development tools and jail-only caches, which keep downloaded dependencies between launches.\n\nNot included\nNo download host opens. Allow one by name, or open the network, to download dependencies.\n\nStill private\nYour real host dependency caches are not shared.\n\nRisk\nDownloaded packages run inside the jail.\n\n{saved}",
                     self.harness
                 )
             }

@@ -601,26 +601,40 @@ Linux it is mounted at each tool's usual path:
   `~/.local/share/pnpm/store`.
 
 macOS cannot mount the store at another path (issue #148), so under the private
-home ai-jail sets the variable each tool reads instead: `CARGO_HOME`, `GOPATH`,
-`GOCACHE`, `npm_config_cache`, `YARN_GLOBAL_FOLDER` (Yarn 2+),
-`BUN_INSTALL_CACHE_DIR`, `PIP_CACHE_DIR`, `UV_CACHE_DIR`, and `DENO_DIR`.
+home ai-jail sets the variable each tool reads instead:
 
-- `~/.cargo/bin` and `~/.rustup` are read-only, as on Linux.
-- In the store, a tool can write only where it keeps its downloads. Cargo's
-  config and credentials are not writable there, nor are the directories for
+| Tool       | Variable             | Kept between sessions                   |
+| ---------- | -------------------- | --------------------------------------- |
+| Cargo      | `CARGO_HOME`         | `registry` and `git`                    |
+| Go modules | `GOPATH`             | downloaded modules, not toolchains      |
+| Yarn 2+    | `YARN_GLOBAL_FOLDER` | downloaded packages                     |
+| npm        | `npm_config_cache`   | downloaded packages, not `npx` installs |
+| Go builds  | `GOCACHE`            | nothing                                 |
+| uv         | `UV_CACHE_DIR`       | nothing                                 |
+| Deno       | `DENO_DIR`           | nothing                                 |
+
+- Only downloaded dependencies are kept. Programs and build results, which a
+  later jail would run, last for one session: the last four caches are in the
+  jail's temporary directory, and ai-jail removes them when it exits. npm's
+  downloads there are a link to the store. uv and Deno download again in each
+  session.
+- `~/.cargo/bin` and `~/.rustup` are read-only, as on Linux. Cargo's config and
+  credentials are not writable in the store, nor are the directories for
   installed programs: use `cargo install --root`, or set `GOBIN` for
   `go install`.
-- Some programs that a tool downloads and runs itself are not kept, because
-  later jails would run them too: `npx` packages, the Go toolchain that a
-  `go.mod` asks for, and the formatter of `uv format`. Others are, such as the
-  environments of `uv run --with`. Mapping the store with `--rw-map` does not
-  change this.
-- `npx <package>`, `npm create`, `uv format` and a newer Go therefore fail. To
-  use one for a session, point the tool's variable at `$TMPDIR` inside the jail,
-  as in `npm_config_cache=$TMPDIR/npm npx <package>`. npm's advice to run
-  `sudo chown` does not apply.
-- pnpm is left as it is: it keeps its store in the project (`.pnpm-store`), and
-  the version a project pins, or refuses to run without, stays its own choice.
+- A `go.mod` that asks for a newer Go than the installed one fails. To keep
+  that Go in the temporary directory instead, run `export GOPATH=$TMPDIR/go`
+  inside the jail. ai-jail does not remove that copy.
+- Yarn's `nodeLinker: pnpm` and `nmMode: hardlinks-global` fail, because they
+  share package files between projects: a change in one shows up in the others.
+  To use them, run `export YARN_GLOBAL_FOLDER=$TMPDIR/yarn` inside the jail.
+  ai-jail does not remove that copy either.
+- pnpm, Bun and pip are left as they are, because they work without a cache.
+  pnpm keeps its store in the project (`.pnpm-store`). Which pnpm version a
+  project pins, and whether it refuses another one, stays its own choice.
+- pnpm 12 keeps locks in `/tmp`, which the jail does not share. Create
+  `/tmp/pnpm-store-operation-locks-$(id -u)` and pass it with `--rw-map`.
+- Maven and Gradle are not covered.
 - The network stays as it was: without `--network` or `--allow-host`, nothing
   can be downloaded.
 - Cargo reads credentials only from the store, so mapping
@@ -631,7 +645,9 @@ home ai-jail sets the variable each tool reads instead: `CARGO_HOME`, `GOPATH`,
   the directory where it keeps its downloads. ai-jail then adds no access for
   it. It also leaves out a cache that you deny or make read-only, and one that
   has a link where the tool would write.
-- Maven and Gradle are not covered either.
+- The variables win over a cache location in a project's own config, such as
+  `cache` in `.npmrc` or `cache-dir` for uv. Pass the variable with `--env` to
+  use the project's location.
 - Go and pip check certificates through macOS, so their downloads also need
   `--macos-trustd`. uv needs `--macos-host-ipc`.
 - Yarn 2+ ignores the proxy that filtered egress relies on, so its downloads

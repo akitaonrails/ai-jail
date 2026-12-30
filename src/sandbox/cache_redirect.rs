@@ -3,7 +3,8 @@
 //! Linux binds the jail-owned store over each tool's own cache directory
 //! ([`super::toolchain_maps`]). Seatbelt cannot give a path a different
 //! destination (#148), so on macOS each tool is pointed at the same store
-//! with the variable it reads for its cache location.
+//! with the variable it reads for its cache location. Only dependencies are
+//! kept there; programs and build results last for one launch.
 
 use super::{canonicalize_existing_prefix, home_dir, toolchain_cache_root};
 use crate::config::{self, Config};
@@ -12,60 +13,90 @@ use crate::output;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-/// Each tool's variable, its directory in the store, what it uses under
-/// `$HOME` without the variable, where the downloads sit below that, and what
-/// it may write in the store, where `*` stands for any part of a name.
-/// Nothing else there is writable: Cargo's settings or a `bin`, for example,
-/// would carry over to every later jail. [`PROGRAMS`] narrows this further.
+/// Each tool's variable, the name of its cache, what it uses under `$HOME`
+/// without the variable, where the downloads sit below that, and where the
+/// cache goes.
 ///
 /// All of them are set, whether or not the host has the tool's directory: on
 /// Linux a tool without a cache map can still write to the private home, on
 /// macOS it has nowhere else.
 ///
-/// pnpm is left out: it works without a cache here, with a store in the
-/// project, and its home also holds the pnpm versions that projects pin. Maven
-/// and Gradle are too: the JVM ignores the proxy variables that filtered
+/// pnpm, Bun and pip are left out, because they work here without a cache.
+/// pnpm's home also holds the pnpm versions that projects pin. Maven and
+/// Gradle are left out too: the JVM ignores the proxy variables that filtered
 /// egress relies on, and Gradle also needs loopback sockets.
-const CACHE_REDIRECTS: &[(&str, &str, &str, &str, &[&str])] = &[
-    ("CARGO_HOME", "cargo", ".cargo", "registry", CARGO_WRITES),
+const CACHE_REDIRECTS: &[(&str, &str, &str, &str, Place)] = &[
+    // The downloads, and the files Cargo locks them with.
+    (
+        "CARGO_HOME",
+        "cargo",
+        ".cargo",
+        "registry",
+        Store(&["registry", "git", ".package-cache", ".package-cache-mutate"]),
+    ),
     // GOPATH rather than GOMODCACHE: `go` keeps its checksum database next
     // to the module cache, and fails when it cannot write there.
-    ("GOPATH", "go", "go", "pkg", &["pkg"]),
-    ("GOCACHE", "go-build", "Library/Caches/go-build", "", ALL),
-    ("npm_config_cache", "npm", ".npm", "", ALL),
-    // Yarn 2+. YARN_CACHE_FOLDER would override a cache that a project
-    // commits to its repository.
-    ("YARN_GLOBAL_FOLDER", "yarn", ".yarn/berry", "", ALL),
     (
-        "BUN_INSTALL_CACHE_DIR",
-        "bun",
-        ".bun/install/cache",
-        "",
-        ALL,
+        "GOPATH",
+        "go",
+        "go",
+        "pkg",
+        Store(&["pkg/mod", "pkg/sumdb"]),
     ),
-    ("PIP_CACHE_DIR", "pip", "Library/Caches/pip", "", ALL),
-    ("UV_CACHE_DIR", "uv", ".cache/uv", "", ALL),
-    ("DENO_DIR", "deno", "Library/Caches/deno", "", ALL),
+    // Yarn 2+. YARN_CACHE_FOLDER would override a cache that a project
+    // commits to its repository. Every install creates `index`.
+    (
+        "YARN_GLOBAL_FOLDER",
+        "yarn",
+        ".yarn/berry",
+        "",
+        Store(&["cache", "metadata", "index"]),
+    ),
+    // Next to its downloads npm keeps `npx` packages, and packages that it
+    // installs keep prebuilt programs there.
+    (
+        "npm_config_cache",
+        "npm",
+        ".npm",
+        "",
+        Session(&["_cacache"]),
+    ),
+    // These mix their downloads with what they built from them.
+    (
+        "GOCACHE",
+        "go-build",
+        "Library/Caches/go-build",
+        "",
+        Session(&[]),
+    ),
+    ("UV_CACHE_DIR", "uv", ".cache/uv", "", Session(&[])),
+    ("DENO_DIR", "deno", "Library/Caches/deno", "", Session(&[])),
 ];
 
-/// The tool's directory holds nothing but its cache.
-const ALL: &[&str] = &[""];
+/// Where a tool's cache is. Either way, a later jail would run whatever this
+/// one leaves behind, so only the named downloads outlive the launch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// In the store, where the tool can write to these names only. The path
+    /// stays the same between launches: Cargo and Yarn write it to projects.
+    Store(&'static [&'static str]),
+    /// In the launch's temporary directory, which [`SessionCaches`] clears.
+    /// These names are links to the store.
+    Session(&'static [&'static str]),
+}
+use Place::{Session, Store};
 
-/// The downloads, and the files Cargo locks them with.
-const CARGO_WRITES: &[&str] =
-    &["registry", "git", ".package-cache", ".package-cache-mutate"];
-
-/// Programs that a tool downloads and later runs by itself: packages for
-/// `npx`, the Go toolchain a `go.mod` asks for and the formatter of
-/// `uv format`. A later jail would run whatever an earlier one left there, so
-/// not even a map of the store makes them writable.
-///
-/// Not every program can be told apart: uv keeps the environments of
-/// `uv run --with`, and Go what `go run` builds, among their other files.
-const PROGRAMS: &[(&str, &str)] = &[
+/// What a tool cannot write within the kept paths, not even with a map of the
+/// store.
+const BLOCKED: &[(&str, &str)] = &[
+    // The Go toolchains that a `go.mod` asks for, which a later jail would
+    // run. `go` keeps them among the modules.
     ("GOPATH", "pkg/mod/golang.org/toolchain@*"),
-    ("npm_config_cache", "_npx"),
-    ("UV_CACHE_DIR", "binaries-v*"),
+    ("GOPATH", "pkg/mod/cache/download/golang.org/toolchain"),
+    // Files that Yarn hard-links into every project that uses its `pnpm`
+    // linker: a jail could change those of another project. The other linkers
+    // only need the directories.
+    ("YARN_GLOBAL_FOLDER", "index/*/*"),
 ];
 
 /// The caches that this launch uses: every tool's that [`plan`] checked and
@@ -75,22 +106,37 @@ const PROGRAMS: &[(&str, &str)] = &[
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct CachePlan {
     caches: Vec<Cache>,
+    /// Where the caches for this launch only are, if it has any.
+    session: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Cache {
     var: &'static str,
+    /// The value of the variable.
     dir: PathBuf,
-    writes: &'static [&'static str],
+    place: Place,
+    /// What outlives the launch, in the store.
+    kept: Vec<PathBuf>,
 }
 
 impl CachePlan {
-    /// The variables that point a tool at its cache.
-    pub(crate) fn names(&self) -> impl Iterator<Item = &'static str> {
-        self.caches.iter().map(|cache| cache.var)
+    /// The variables that point into the store.
+    pub(crate) fn store_names(&self) -> Vec<&'static str> {
+        self.names(|cache| !cache.in_session())
     }
 
-    /// The same variables, as `--env` entries. They only say where a cache
+    /// The variables that point into the launch's temporary directory.
+    pub(crate) fn session_names(&self) -> Vec<&'static str> {
+        self.names(Cache::in_session)
+    }
+
+    fn names(&self, which: impl Fn(&Cache) -> bool) -> Vec<&'static str> {
+        let caches = self.caches.iter().filter(|cache| which(cache));
+        caches.map(|cache| cache.var).collect()
+    }
+
+    /// All of these variables, as `--env` entries. They only say where a cache
     /// is: how a tool behaves is up to the project and the user.
     #[cfg(any(target_os = "macos", test))]
     pub(crate) fn env(&self) -> Vec<String> {
@@ -100,48 +146,89 @@ impl CachePlan {
             .collect()
     }
 
-    /// What the tools may write. A link in the store is not resolved, so one
-    /// that another jail leaves there cannot move the grant.
+    /// What the tools may write in the store. A link there is not resolved, so
+    /// one that another jail leaves cannot move the grant.
     pub(crate) fn writable_paths(&self) -> Vec<PathBuf> {
-        self.caches.iter().flat_map(Cache::writable_paths).collect()
+        let kept = self.caches.iter().flat_map(|cache| &cache.kept);
+        kept.cloned().collect()
     }
 
     /// What stays read-only, also within [`Self::writable_paths`].
-    pub(crate) fn program_paths(&self) -> Vec<PathBuf> {
+    pub(crate) fn blocked_paths(&self) -> Vec<PathBuf> {
         self.caches
             .iter()
             .flat_map(|cache| {
-                PROGRAMS
+                BLOCKED
                     .iter()
                     .filter(|(var, _)| *var == cache.var)
                     .map(|(_, path)| cache.dir.join(path))
             })
             .collect()
     }
+
+    /// Keep the result until the launch ends.
+    pub(crate) fn session_caches(&self) -> SessionCaches {
+        SessionCaches(self.session.clone())
+    }
 }
 
 impl Cache {
-    fn writable_paths(&self) -> impl Iterator<Item = PathBuf> {
-        // `components` drops the slash that joining "" leaves.
-        self.writes
-            .iter()
-            .map(|name| self.dir.join(name).components().collect())
+    fn in_session(&self) -> bool {
+        matches!(self.place, Session(_))
     }
 
-    /// Create the directory, and refuse a link where the tool would write:
-    /// the grant does not follow it.
+    /// Create the directory and what the tool cannot create itself, and refuse
+    /// a link where it would write: the grant does not follow it.
     fn prepare(&self, dry_run: bool) -> Result<(), String> {
         prepare(&self.dir, dry_run)?;
-        match self.writable_paths().find(|path| path.is_symlink()) {
-            Some(link) => Err(format!("{} is a link", link.display())),
-            None => Ok(()),
+        for path in &self.kept {
+            // From the top, so that nothing is created through a link. The
+            // tool can create `pkg/mod`, but not the `pkg` around it.
+            if let Some(dir) = path.parent() {
+                prepare(dir, dry_run)?;
+            }
+            if path.is_symlink() {
+                return Err(format!("{} is a link", path.display()));
+            }
+            if self.in_session()
+                && let Some(name) = path.file_name()
+            {
+                prepare(path, dry_run)?;
+                if !dry_run {
+                    std::os::unix::fs::symlink(path, self.dir.join(name))
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Removes the caches that are for one launch only.
+pub(crate) struct SessionCaches(Option<PathBuf>);
+
+impl Drop for SessionCaches {
+    fn drop(&mut self) {
+        if let Some(dir) = &self.0
+            && let Err(e) = clear(dir)
+        {
+            output::warn(&format!("Cannot remove {}: {e}", dir.display()));
         }
     }
 }
 
-/// Decide which package managers use the jail-owned store in this launch, and
-/// create their directories there. A dry run reports the same plan without
-/// creating them.
+fn clear(dir: &Path) -> Result<(), String> {
+    match std::fs::remove_dir_all(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e.to_string())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Decide which package managers get a cache in this launch, in the jail-owned
+/// store or for the session, and create its directory. A dry run reports the
+/// same plan without creating anything.
 pub(crate) fn plan(
     config: &Config,
     project: &Path,
@@ -155,26 +242,44 @@ pub(crate) fn plan(
         std::env::var_os(var)
             .or_else(|| std::env::var_os(var.to_ascii_uppercase()))
     };
-    plan_in(
-        config,
-        project,
-        &home_dir(),
-        &store_root(),
-        dry_run,
-        host_env,
-    )
+    #[cfg(target_os = "macos")]
+    let session = if dry_run {
+        super::seatbelt::macos_session_tmpdir_path()
+    } else {
+        super::seatbelt::macos_session_tmpdir()
+    };
+    #[cfg(not(target_os = "macos"))]
+    let session: Option<PathBuf> = None;
+    let places = Places {
+        home: home_dir(),
+        store: store_root(),
+        session: session.map(|dir| dir.join("ai-jail-cache")),
+    };
+    plan_in(config, project, &places, dry_run, host_env)
 }
 
-/// [`plan`] for a given home and store, on any platform.
+/// Where a plan looks for the host's caches and puts those of the jail.
+pub(crate) struct Places {
+    pub(crate) home: PathBuf,
+    pub(crate) store: PathBuf,
+    /// `None` if this launch has no temporary directory.
+    pub(crate) session: Option<PathBuf>,
+}
+
+/// [`plan`] for given places, on any platform.
 pub(crate) fn plan_in(
     config: &Config,
     project: &Path,
-    home: &Path,
-    store: &Path,
+    places: &Places,
     dry_run: bool,
     host_env: impl Fn(&str) -> Option<OsString>,
 ) -> CachePlan {
-    let mut caches = requested(config, home, store, host_env);
+    let Places {
+        home,
+        store,
+        session,
+    } = places;
+    let mut caches = requested(config, places, host_env);
     let usable = |dir: &Path, ready: Result<(), String>| {
         if let Err(e) = &ready {
             output::warn(&format!(
@@ -184,23 +289,35 @@ pub(crate) fn plan_in(
         }
         ready.is_ok()
     };
-    // The store and the `ai-jail` directory around it hold every tool's cache.
+    // The store and the `ai-jail` directory around it hold all that is kept.
     let shared = |dir: &Path| usable(dir, prepare(dir, dry_run));
-    if caches.is_empty()
+    if caches.iter().all(|cache| cache.kept.is_empty())
         || !store.parent().is_some_and(shared)
         || !shared(store)
     {
-        return CachePlan::default();
+        caches.retain(|cache| cache.kept.is_empty());
+    }
+    // The temporary directory is named after the process, so an earlier launch
+    // that did not end cleanly can have left its caches there.
+    if let Some(dir) = session
+        && !dry_run
+        && !usable(dir, clear(dir))
+    {
+        caches.retain(|cache| !cache.in_session());
     }
     caches.retain(|cache| usable(&cache.dir, cache.prepare(dry_run)));
     // After creating them, because a glob matches only what exists.
     let closed = closed_paths(config, project, home, store);
     caches.retain(|cache| {
         !cache
-            .writable_paths()
+            .kept
+            .iter()
             .any(|path| closed.iter().any(|dir| path.starts_with(dir)))
     });
-    CachePlan { caches }
+    let session = session
+        .clone()
+        .filter(|_| caches.iter().any(Cache::in_session));
+    CachePlan { caches, session }
 }
 
 /// What the user makes read-only or denies, as the profile will: with globs
@@ -248,12 +365,15 @@ fn is_passed(config: &Config, var: &str) -> bool {
     })
 }
 
-/// Create a directory of the store. A jail can leave a link in its place,
-/// which must not decide where the next one writes.
+/// Create a cache directory. A jail can leave a link in its place, which must
+/// not decide where the next one writes.
 fn prepare(dir: &Path, dry_run: bool) -> Result<(), String> {
     match dir.symlink_metadata() {
         Ok(found) if found.is_dir() => Ok(()),
-        Ok(_) => Err("it is a link or a file, not a directory".into()),
+        Ok(_) => Err(format!(
+            "{} is a link or a file, not a directory",
+            dir.display()
+        )),
         Err(_) if dry_run => Ok(()),
         Err(_) => std::fs::create_dir_all(dir).map_err(|e| e.to_string()),
     }
@@ -277,10 +397,14 @@ fn store_root() -> PathBuf {
 /// maps the place the tool keeps its downloads.
 fn requested(
     config: &Config,
-    home: &Path,
-    store: &Path,
+    places: &Places,
     host_env: impl Fn(&str) -> Option<OsString>,
 ) -> Vec<Cache> {
+    let Places {
+        home,
+        store,
+        session,
+    } = places;
     let resolved = |maps: &[PathBuf]| -> Vec<PathBuf> {
         maps.iter()
             .map(|map| canonicalize_existing_prefix(&config::map_source(map)))
@@ -292,20 +416,15 @@ fn requested(
 
     // GOPATH must be absolute and cannot hold a ':'. A '*' would widen the
     // grants.
-    if !store
-        .to_str()
-        .is_some_and(|root| root.starts_with('/') && !root.contains([':', '*']))
-    {
-        return Vec::new();
-    }
+    let valid = store.to_str().is_some_and(|root| {
+        root.starts_with('/') && !root.contains([':', '*'])
+    });
     // The trusted config directory must stay out of reach.
     let trusted =
         trusted_store_root().map(|dir| canonicalize_existing_prefix(&dir));
-    if trusted
-        .is_some_and(|dir| dir.starts_with(store) || store.starts_with(&dir))
-    {
-        return Vec::new();
-    }
+    let reaches_trusted = trusted
+        .is_some_and(|dir| dir.starts_with(store) || store.starts_with(&dir));
+    let store = (valid && !reaches_trusted).then_some(store);
     CACHE_REDIRECTS
         .iter()
         .filter(|(var, _, default, downloads, _)| {
@@ -322,10 +441,22 @@ fn requested(
                     downloads.starts_with(map) || map.starts_with(&downloads)
                 })
         })
-        .map(|&(var, dir, .., writes)| Cache {
-            var,
-            dir: store.join(dir),
-            writes,
+        .filter_map(|&(var, name, .., place)| {
+            let (root, keeps) = match place {
+                Store(keeps) => (store, keeps),
+                Session(keeps) => (session.as_ref(), keeps),
+            };
+            let kept = keeps
+                .iter()
+                .map(|kept| Some(store?.join(name).join(kept)))
+                .collect::<Option<_>>()?;
+            let dir = root?.join(name);
+            Some(Cache {
+                var,
+                dir,
+                place,
+                kept,
+            })
         })
         .collect()
 }
@@ -336,8 +467,8 @@ fn requested(
 pub(crate) fn host_cargo_bin(config: &Config) -> Option<PathBuf> {
     let moved = config
         .dependency_caches
-        .names()
-        .any(|var| var == "CARGO_HOME");
+        .store_names()
+        .contains(&"CARGO_HOME");
     let home = std::env::var_os("CARGO_HOME")
         .map_or_else(|| home_dir().join(".cargo"), PathBuf::from);
     Some(home.join("bin"))
@@ -350,21 +481,38 @@ mod tests {
 
     const HOME: &str = "/nonexistent/u";
     const ROOT: &str = "/nonexistent/u/.local/share/ai-jail/cache";
+    const SESSION_ROOT: &str = "/nonexistent/tmp/ai-jail-1/ai-jail-cache";
+
+    fn places(home: &Path, store: &Path, session: &Path) -> Places {
+        Places {
+            home: home.into(),
+            store: store.into(),
+            session: Some(session.into()),
+        }
+    }
 
     /// A dry run, so nothing is created.
     fn planned_at(config: &Config, store: &str) -> CachePlan {
         let project = Path::new("/nonexistent/project");
-        let (home, store) = (Path::new(HOME), Path::new(store));
-        plan_in(config, project, home, store, true, |_| None)
+        let places =
+            places(HOME.as_ref(), store.as_ref(), SESSION_ROOT.as_ref());
+        plan_in(config, project, &places, true, |_| None)
     }
 
     fn planned(config: &Config) -> CachePlan {
         planned_at(config, ROOT)
     }
 
-    fn names(config: &Config) -> Vec<&'static str> {
-        planned(config).names().collect()
+    fn all_names(plan: &CachePlan) -> Vec<&'static str> {
+        [plan.store_names(), plan.session_names()].concat()
     }
+
+    fn names(config: &Config) -> Vec<&'static str> {
+        all_names(&planned(config))
+    }
+
+    /// Those that keep nothing, so that they need no store.
+    const NOT_KEPT: [&str; 3] = ["GOCACHE", "UV_CACHE_DIR", "DENO_DIR"];
 
     fn all_but(skipped: &[&str]) -> Vec<&'static str> {
         CACHE_REDIRECTS
@@ -379,11 +527,16 @@ mod tests {
     }
 
     #[test]
-    fn every_tool_gets_its_own_directory_in_the_store() {
+    fn every_tool_gets_its_own_directory() {
         let entries = planned(&Config::default()).env();
         assert_eq!(entries.len(), CACHE_REDIRECTS.len());
         assert!(entries.contains(&format!("CARGO_HOME={ROOT}/cargo")));
-        assert!(entries.contains(&format!("npm_config_cache={ROOT}/npm")));
+        assert!(entries.contains(&format!("GOCACHE={SESSION_ROOT}/go-build")));
+        // Only its downloads are in the store.
+        let npm = format!("npm_config_cache={SESSION_ROOT}/npm");
+        assert!(entries.contains(&npm));
+        let kept = planned(&Config::default()).writable_paths();
+        assert!(kept.contains(&Path::new(ROOT).join("npm/_cacache")));
         let values: std::collections::HashSet<_> = entries
             .iter()
             .map(|entry| entry.split_once('=').unwrap().1)
@@ -400,22 +553,17 @@ mod tests {
                 // npm accepts either case.
                 "NPM_CONFIG_CACHE=/tmp/npm".into(),
                 // Naming the store does not make it a cache of this launch.
-                format!("DENO_DIR={ROOT}/deno"),
+                format!("GOPATH={ROOT}/go"),
             ],
             ..Config::default()
         };
         let plan = planned(&config);
         assert_eq!(
-            plan.names().collect::<Vec<_>>(),
-            all_but(&[
-                "GOCACHE",
-                "UV_CACHE_DIR",
-                "npm_config_cache",
-                "DENO_DIR"
-            ])
+            all_names(&plan),
+            all_but(&["GOCACHE", "UV_CACHE_DIR", "npm_config_cache", "GOPATH"])
         );
-        for paths in [plan.writable_paths(), plan.program_paths()] {
-            for own in ["go-build", "uv", "npm", "deno"] {
+        for paths in [plan.writable_paths(), plan.blocked_paths()] {
+            for own in ["npm", "go"] {
                 let own = Path::new(ROOT).join(own);
                 assert!(!paths.iter().any(|path| path.starts_with(&own)));
             }
@@ -431,37 +579,111 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let store = root.join("ai-jail/cache");
         let other = root.join("other");
-        for dir in [&store.join("cargo"), &other] {
+        for dir in [&store.join("cargo"), &store.join("go"), &other] {
             std::fs::create_dir_all(dir).unwrap();
         }
-        // The directory itself, or a place below it that the tool writes to.
-        for link in ["npm", "cargo/registry"] {
+        // The directory itself, a place below it that the tool writes to, or
+        // one in between.
+        for link in ["npm", "cargo/registry", "go/pkg"] {
             std::os::unix::fs::symlink(&other, store.join(link)).unwrap();
         }
-        std::fs::write(store.join("uv"), "").unwrap();
-        let skipped = ["npm_config_cache", "CARGO_HOME", "UV_CACHE_DIR"];
+        let skipped = ["npm_config_cache", "CARGO_HOME", "GOPATH"];
 
+        let places = places(&root, &store, &root.join("session"));
         let run = |dry_run| {
-            let config = Config::default();
-            plan_in(&config, &root, &root, &store, dry_run, |_| None)
+            plan_in(&Config::default(), &root, &places, dry_run, |_| None)
         };
         let dry = run(true);
-        assert!(!store.join("go").exists());
+        assert!(!store.join("yarn").exists());
+        assert!(!root.join("session").exists());
         let plan = run(false);
-        assert!(store.join("go").is_dir());
+        assert!(store.join("yarn").is_dir());
         assert_eq!(dry, plan);
-        assert_eq!(plan.names().collect::<Vec<_>>(), all_but(&skipped));
-        for paths in [plan.writable_paths(), plan.program_paths()] {
-            for dir in ["npm", "cargo", "uv"] {
+        assert_eq!(all_names(&plan), all_but(&skipped));
+        // Nor is anything created through a link.
+        assert_eq!(std::fs::read_dir(&other).unwrap().count(), 0);
+        for paths in [plan.writable_paths(), plan.blocked_paths()] {
+            for dir in ["npm", "cargo", "go"] {
                 let dir = store.join(dir);
                 assert!(!paths.iter().any(|path| path.starts_with(&dir)));
             }
         }
 
-        // A link in place of the whole store leaves nothing.
+        // A file in place of one that is kept, then a link in place of the
+        // whole store, which leaves only the caches that need no store.
+        std::fs::remove_dir_all(store.join("yarn")).unwrap();
+        std::fs::write(store.join("yarn"), "").unwrap();
+        assert_eq!(all_names(&run(false)), NOT_KEPT);
         std::fs::remove_dir_all(&store).unwrap();
         std::os::unix::fs::symlink(&other, &store).unwrap();
-        assert_eq!(run(false), CachePlan::default());
+        let plan = run(false);
+        assert_eq!(all_names(&plan), NOT_KEPT);
+        assert!(plan.writable_paths().is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// What a tool built in one launch must not reach another one, also when
+    /// the process id, and with it the directory, comes round again.
+    #[test]
+    fn session_caches_start_empty_and_are_removed() {
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("ai-jail-cache-session-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let session = root.join("session");
+        let built = session.join("go-build/built");
+        std::fs::create_dir_all(built.parent().unwrap()).unwrap();
+        std::fs::write(&built, "").unwrap();
+
+        let places = places(&root, &root.join("ai-jail/cache"), &session);
+        let run = |config: &Config, dry_run| {
+            plan_in(config, &root, &places, dry_run, |_| None)
+        };
+        run(&Config::default(), true);
+        assert!(built.exists());
+        let plan = run(&Config::default(), false);
+        assert!(!built.exists());
+        let guard = plan.session_caches();
+        for file in ["go-build/built", "npm/_npx", "npm/_cacache/item"] {
+            std::fs::write(session.join(file), "").unwrap();
+        }
+        drop(guard);
+        assert!(!session.exists());
+        // The link was removed, not what it leads to.
+        let npm = root.join("ai-jail/cache/npm");
+        assert!(npm.join("_cacache/item").is_file());
+        assert!(!npm.join("_npx").exists());
+
+        // A link there is removed, not followed.
+        let other = root.join("other");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(other.join("item"), "").unwrap();
+        std::os::unix::fs::symlink(&other, &session).unwrap();
+        run(&Config::default(), false);
+        assert!(!session.is_symlink());
+        assert!(other.join("item").exists());
+
+        // Nothing to remove when no tool uses it, and no cache when what an
+        // earlier launch left cannot be removed.
+        let config = Config {
+            env_pass: [&NOT_KEPT[..], &["npm_config_cache"]]
+                .concat()
+                .iter()
+                .map(|var| format!("{var}=/x"))
+                .collect(),
+            ..Config::default()
+        };
+        assert_eq!(run(&config, false).session, None);
+        assert!(!session.exists());
+        std::fs::write(&session, "").unwrap();
+        let plan = run(&Config::default(), false);
+        assert_eq!(all_names(&plan), plan.store_names());
+        assert_eq!(
+            plan.store_names(),
+            ["CARGO_HOME", "GOPATH", "YARN_GLOBAL_FOLDER"]
+        );
+        assert_eq!(plan.session, None);
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -476,9 +698,8 @@ mod tests {
         let names = |config: Config| {
             // The globs match on the first launch as well.
             let _ = std::fs::remove_dir_all(&store);
-            plan_in(&config, &root, &root, &store, false, |_| None)
-                .names()
-                .collect::<Vec<_>>()
+            let places = places(&root, &store, &root.join("session"));
+            all_names(&plan_in(&config, &root, &places, false, |_| None))
         };
         let deny = |path: &str, except: &str| Config {
             deny_paths: vec![store.join(path)],
@@ -486,17 +707,14 @@ mod tests {
             ..Config::default()
         };
         assert_eq!(names(deny("n*", "none")), all_but(&["npm_config_cache"]));
-        assert_eq!(
-            names(deny("*o", "go")),
-            all_but(&["CARGO_HOME", "DENO_DIR"])
-        );
+        assert_eq!(names(deny("*o", "go")), all_but(&["CARGO_HOME"]));
         assert_eq!(names(deny("npm", "npm")), all_but(&[]));
         let mask = Config {
             // The second one is relative to the project.
-            mask: vec![store.join("u?"), "ai-jail/cache/p[i]p".into()],
+            mask: vec![store.join("g?"), "ai-jail/cache/y[a]rn".into()],
             ..Config::default()
         };
-        assert_eq!(names(mask), all_but(&["UV_CACHE_DIR", "PIP_CACHE_DIR"]));
+        assert_eq!(names(mask), all_but(&["GOPATH", "YARN_GLOBAL_FOLDER"]));
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -505,7 +723,12 @@ mod tests {
     fn only_the_locations_of_caches_are_set() {
         for entry in planned(&Config::default()).env() {
             let (var, value) = entry.split_once('=').unwrap();
-            assert!(Path::new(value).starts_with(ROOT), "{entry}");
+            assert!(
+                [ROOT, SESSION_ROOT]
+                    .iter()
+                    .any(|root| Path::new(value).starts_with(root)),
+                "{entry}"
+            );
             assert!(!var.to_ascii_lowercase().contains("pnpm"), "{entry}");
         }
     }
@@ -513,9 +736,19 @@ mod tests {
     #[test]
     fn programs_are_not_dependency_data() {
         let plan = planned(&Config::default());
-        assert_eq!(plan.program_paths().len(), PROGRAMS.len());
+        assert_eq!(plan.blocked_paths().len(), BLOCKED.len());
         let writable = plan.writable_paths();
-        for never in ["cargo/bin", "go/bin"] {
+        for never in [
+            "cargo/bin",
+            "go/bin",
+            "go/pkg/darwin_arm64",
+            "npm/_npx",
+            "npm/_prebuilds",
+            "yarn/store",
+            "go-build",
+            "uv",
+            "deno",
+        ] {
             let never = Path::new(ROOT).join(never);
             assert!(!writable.iter().any(|dir| never.starts_with(dir)));
         }
@@ -537,10 +770,7 @@ mod tests {
             rw_maps: maps(&["Library/Caches"]),
             ..Config::default()
         };
-        assert_eq!(
-            names(&config),
-            all_but(&["GOCACHE", "PIP_CACHE_DIR", "DENO_DIR"])
-        );
+        assert_eq!(names(&config), all_but(&["GOCACHE", "DENO_DIR"]));
     }
 
     #[test]
@@ -565,37 +795,38 @@ mod tests {
                 rw_maps: vec!["/nonexistent/go".into()],
                 ..Config::default()
             };
-            let (home, store) = (Path::new(HOME), Path::new(ROOT));
-            plan_in(&config, home, home, store, true, host)
-                .names()
-                .any(|var| var == "GOPATH")
+            let home = Path::new(HOME);
+            let places = places(home, ROOT.as_ref(), SESSION_ROOT.as_ref());
+            plan_in(&config, home, &places, true, host)
+                .store_names()
+                .contains(&"GOPATH")
         };
         assert!(!redirected(true));
         assert!(redirected(false));
     }
 
     #[test]
-    fn an_unusable_store_adds_nothing() {
+    fn an_unusable_store_is_not_used() {
         let read_only_store = Config {
             ro_maps: maps(&[".local/share"]),
             ..Config::default()
         };
-        assert_eq!(planned(&read_only_store), CachePlan::default());
+        assert_eq!(names(&read_only_store), NOT_KEPT);
         let hidden_store = Config {
             hide_dotdirs: vec!["local".into()],
             ..Config::default()
         };
-        assert_eq!(planned(&hidden_store), CachePlan::default());
+        assert_eq!(names(&hidden_store), NOT_KEPT);
         let store = Path::new(ROOT);
         let some = Config {
-            ro_maps: vec![store.join("uv")],
+            ro_maps: vec![store.join("yarn")],
             deny_paths: vec![store.join("npm")],
             mask: vec![store.join("go/pkg")],
             ..Config::default()
         };
         assert_eq!(
             names(&some),
-            all_but(&["UV_CACHE_DIR", "npm_config_cache", "GOPATH"])
+            all_but(&["YARN_GLOBAL_FOLDER", "npm_config_cache", "GOPATH"])
         );
         let _lock = crate::test_utils::ENV_LOCK.lock().unwrap();
         let _config = crate::test_utils::EnvVarGuard::set(
@@ -610,7 +841,7 @@ mod tests {
             "/nonexistent/x",
         ] {
             let plan = planned_at(&Config::default(), root);
-            assert_eq!(plan, CachePlan::default(), "{root}");
+            assert_eq!(all_names(&plan), NOT_KEPT, "{root}");
         }
     }
 }

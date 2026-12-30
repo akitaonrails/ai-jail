@@ -2270,6 +2270,10 @@ fn run(
             },
         )?,
     };
+    // From here on, the caches that are not kept go when this function returns,
+    // whether or not the command starts. A dry run created none.
+    let _session_caches = (!cli.dry_run)
+        .then(|| finalized.config.dependency_caches.session_caches());
     let mut launch_runner = LaunchRunner::new(finalized);
     let effective_limits = checked_limits(launch_runner.config(), &store)?;
     if let Some(warning) = launch_runner.github_warning() {

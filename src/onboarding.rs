@@ -925,7 +925,7 @@ fn dependency_grant(harness: &str, saved: Option<bool>) -> GrantSpec {
             resource: "Jail-owned dependency caches".into(),
             access: "Read toolchain binaries and write isolated caches".into(),
             process: process_label(harness),
-            duration: format!("{}; jail-owned caches persist across runs", duration(saved)),
+            duration: format!("{}; downloaded dependencies persist across runs, programs and build results do not", duration(saved)),
             scope: "Jail-owned caches; no network destination".into(),
             limits: "Downloaded packages execute inside the jail; downloading them needs a separate network choice".into(),
             default: "Enabled by the first-run For developers preset; Fully closed disables it".into(),
@@ -3050,23 +3050,31 @@ pub(crate) fn render_effective_access_with_forge(
             lines.push(format!("- {category}: {label} {}; mapped tree access; exact encoded source/destination; readable data can leave through allowed network access", safe_path(&displayed_path)?));
         }
     }
-    let cache_names: Vec<_> = config.dependency_caches.names().collect();
-    if !cache_names.is_empty() {
+    let store_names = config.dependency_caches.store_names();
+    let session_names = config.dependency_caches.session_names();
+    let kept = config.dependency_caches.writable_paths();
+    if !kept.is_empty() {
         let list = |paths: Vec<PathBuf>| -> Result<String, String> {
             let paths: Result<Vec<_>, _> =
                 paths.iter().map(|path| safe_path(path)).collect();
             Ok(paths?.join(", "))
         };
-        let writable = list(config.dependency_caches.writable_paths())?;
-        let programs = list(config.dependency_caches.program_paths())?;
-        let except = if programs.is_empty() {
+        let writable = list(kept)?;
+        let blocked = list(config.dependency_caches.blocked_paths())?;
+        let except = if blocked.is_empty() {
             String::new()
         } else {
-            format!(", except {programs}")
+            format!(", except {blocked}")
         };
         lines.push(format!("- [WARN] ALLOWED: jail-owned dependency caches {writable}; read and write{except}; downloads are kept for later jails; readable data can leave through allowed network access"));
-        lines.push(format!("- [WARN] ALLOWED: generated variables {}; they point only to the jail-owned dependency cache, where package managers keep downloads instead of in the host cache", cache_names.join(", ")));
     }
+    if !store_names.is_empty() {
+        lines.push(format!("- [WARN] ALLOWED: generated variables {}; they point only to the jail-owned dependency cache, where package managers keep downloads instead of in the host cache", store_names.join(", ")));
+    }
+    if !session_names.is_empty() {
+        lines.push(format!("- [WARN] ALLOWED: generated variables {}; they point only to this launch's temporary directory, and ai-jail removes what is not kept above when the launch ends", session_names.join(", ")));
+    }
+    let cache_names = [store_names, session_names].concat();
     if !config.allow_hosts.is_empty() {
         lines.push(format!("- [WARN] ALLOWED: public hosts {}; filtered TCP connections; named hosts and subdomains with private/loopback resolution blocked; services can receive readable jail data", config.allow_hosts.iter().map(|v| escape_control_bytes(v)).collect::<Vec<_>>().join(", ")));
     }
@@ -3411,23 +3419,20 @@ mod tests {
         let project = std::env::temp_dir();
         let store = Path::new("/nonexistent/data/ai-jail/cache");
         let mut config = Config {
-            env_pass: [
-                "CARGO_HOME",
-                "GOCACHE",
-                "npm_config_cache",
-                "YARN_GLOBAL_FOLDER",
-                "BUN_INSTALL_CACHE_DIR",
-                "PIP_CACHE_DIR",
-            ]
-            .map(|var| format!("{var}=/elsewhere"))
-            .to_vec(),
+            env_pass: ["CARGO_HOME", "GOCACHE", "YARN_GLOBAL_FOLDER"]
+                .map(|var| format!("{var}=/elsewhere"))
+                .to_vec(),
             ..Config::default()
+        };
+        let places = crate::sandbox::cache_redirect::Places {
+            home: project.clone(),
+            store: store.into(),
+            session: Some("/nonexistent/tmp".into()),
         };
         config.dependency_caches = crate::sandbox::cache_redirect::plan_in(
             &config,
             &project,
-            &project,
-            store,
+            &places,
             true,
             |_| None,
         );
@@ -3437,20 +3442,25 @@ mod tests {
             assert!(review.lines().any(|l| l == line), "{line}\n{review}")
         };
         has("- [WARN] ALLOWED: jail-owned dependency caches \
-             /nonexistent/data/ai-jail/cache/go/pkg, \
-             /nonexistent/data/ai-jail/cache/uv, \
-             /nonexistent/data/ai-jail/cache/deno; read and write, except \
+             /nonexistent/data/ai-jail/cache/go/pkg/mod, \
+             /nonexistent/data/ai-jail/cache/go/pkg/sumdb, \
+             /nonexistent/data/ai-jail/cache/npm/_cacache; read and write, except \
              /nonexistent/data/ai-jail/cache/go/pkg/mod/golang.org/toolchain@*, \
-             /nonexistent/data/ai-jail/cache/uv/binaries-v*; downloads are kept for \
-             later jails; readable data can leave through allowed network \
-             access");
+             /nonexistent/data/ai-jail/cache/go/pkg/mod/cache/download/golang.org/toolchain; \
+             downloads are kept for later jails; readable data can leave \
+             through allowed network access");
         has(
-            "- [WARN] ALLOWED: generated variables GOPATH, UV_CACHE_DIR, \
-             DENO_DIR; they point only to the jail-owned dependency cache, \
-             where package managers keep downloads instead of in the host \
-             cache",
+            "- [WARN] ALLOWED: generated variables GOPATH; they point only to \
+             the jail-owned dependency cache, where package managers keep \
+             downloads instead of in the host cache",
         );
-        has("Environment names: DENO_DIR, GOPATH, UV_CACHE_DIR");
+        has("- [WARN] ALLOWED: generated variables npm_config_cache, \
+             UV_CACHE_DIR, DENO_DIR; they point only to this launch's \
+             temporary directory, and ai-jail removes what is not kept above \
+             when the launch ends");
+        has(
+            "Environment names: DENO_DIR, GOPATH, UV_CACHE_DIR, npm_config_cache",
+        );
         assert!(!effective_has_open_authority(&config, &project).unwrap());
 
         // The same location from the user is not a cache of this launch.

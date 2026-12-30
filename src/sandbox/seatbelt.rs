@@ -650,7 +650,10 @@ fn generate_launch_profile(
         &write_deny_paths,
         is_claude,
     );
-    push_cached_program_denies(&mut profile, &config.dependency_caches);
+    push_dependency_cache_denies(&mut profile, &config.dependency_caches);
+    if !lockdown {
+        push_session_tmpdir_deny(&mut profile);
+    }
     push_docker_section(&mut profile, docker_socket.as_deref());
     // These must follow all write grants, including the optional Docker socket
     // rule emitted above, because SBPL uses last-match-wins semantics.
@@ -1526,15 +1529,26 @@ fn push_dependency_cache_section(
     profile.push('\n');
 }
 
-/// Keep programs out of the caches, also where a broader rule makes the store
-/// writable.
-fn push_cached_program_denies(
+/// These also apply where a broader rule makes the store writable.
+fn push_dependency_cache_denies(
     profile: &mut String,
     caches: &super::cache_redirect::CachePlan,
 ) {
-    for path in caches.program_paths() {
+    for path in caches.blocked_paths() {
         let filter = cache_filter(&path);
         profile.push_str(&format!("(deny file-write* {filter})\n"));
+    }
+}
+
+/// Keep the session scratch directory where it is. ai-jail removes caches and
+/// browser state in it by path when the launch ends, so a link in its place
+/// would make it remove something else. What is inside stays writable.
+fn push_session_tmpdir_deny(profile: &mut String) {
+    if let Some(tmpdir) = macos_session_tmpdir_path() {
+        profile.push_str(&format!(
+            "(deny file-write* (literal \"{}\"))\n",
+            sbpl_path(&tmpdir)
+        ));
     }
 }
 
@@ -1891,7 +1905,12 @@ fn validated_macos_tmpdir() -> Option<PathBuf> {
 /// Allowing the whole validated root would expose every host temp
 /// file to the sandbox; the child only ever sees its own session
 /// subtree, and the child's TMPDIR is pointed at it in [`build`].
+/// A link there is ignored, because its rules would apply to the target.
 pub(super) fn macos_session_tmpdir_path() -> Option<PathBuf> {
+    session_tmpdir_name().filter(|session| !session.is_symlink())
+}
+
+fn session_tmpdir_name() -> Option<PathBuf> {
     let root = validated_macos_tmpdir()?;
     Some(root.join(format!("ai-jail-{}", std::process::id())))
 }
@@ -1947,11 +1966,12 @@ fn selected_xcode_bundle(links: &[impl AsRef<Path>]) -> Option<PathBuf> {
 }
 
 /// Prepare the real launch's session directory with mode 0700.
-fn macos_session_tmpdir() -> Option<PathBuf> {
+pub(super) fn macos_session_tmpdir() -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
 
-    let session = macos_session_tmpdir_path()?;
-    if std::fs::create_dir(&session).is_err() && !session.is_dir() {
+    let session = session_tmpdir_name()?;
+    let is_dir = || session.symlink_metadata().is_ok_and(|m| m.is_dir());
+    if std::fs::create_dir(&session).is_err() && !is_dir() {
         output::warn(&format!(
             "cannot create session temp dir {}; temp access disabled",
             session.display()
@@ -4968,14 +4988,7 @@ mod tests {
         };
         let own = |var: &str| format!("{var}=/elsewhere");
         let config = Config {
-            env_pass: vec![
-                own("GOCACHE"),
-                own("YARN_GLOBAL_FOLDER"),
-                own("BUN_INSTALL_CACHE_DIR"),
-                own("PIP_CACHE_DIR"),
-                own("UV_CACHE_DIR"),
-                own("DENO_DIR"),
-            ],
+            env_pass: vec![own("YARN_GLOBAL_FOLDER")],
             ..Config::default()
         };
         assert_eq!(
@@ -4985,10 +4998,11 @@ mod tests {
                 "allow /cargo/git\"))",
                 "allow /cargo/.package-cache\"))",
                 "allow /cargo/.package-cache-mutate\"))",
-                "allow /go/pkg\"))",
-                "allow /npm\"))",
+                "allow /go/pkg/mod\"))",
+                "allow /go/pkg/sumdb\"))",
+                "allow /npm/_cacache\"))",
                 "deny  /go/pkg/mod/golang\\\\.org/toolchain@[^/]*(/|$)\"))",
-                "deny  /npm/_npx\"))",
+                "deny  /go/pkg/mod/cache/download/golang.org/toolchain\"))",
             ]
         );
 
@@ -5001,27 +5015,30 @@ mod tests {
             };
             generate_sbpl_profile(&finalized(&config), &project)
         };
-        let allow =
-            format!("(allow file-read* file-write* (subpath \"{store}/npm\"))");
-        let profile = deny("npm/_logs");
+        let allow = format!(
+            "(allow file-read* file-write* (subpath \"{store}/npm/_cacache\"))"
+        );
+        let profile = deny("npm/_cacache/tmp");
         for access in ["file-read*", "file-write*"] {
-            let rule =
-                format!("(deny {access} (subpath \"{store}/npm/_logs\"))");
+            let rule = format!(
+                "(deny {access} (subpath \"{store}/npm/_cacache/tmp\"))"
+            );
             assert!(profile.find(&rule) > profile.find(&allow), "{access}");
         }
         assert!(profile.contains(&allow));
         assert!(!deny("npm").contains(&allow));
 
-        // A map that makes the store writable does not let programs in.
+        // A map that makes the store writable does not let toolchains in.
         let mapped = Config {
             rw_maps: vec![store.into()],
             ..config.clone()
         };
         let profile = generate_sbpl_profile(&finalized(&mapped), &project);
         let map = format!("(allow file-write* (subpath \"{store}\"))");
-        let npx = format!("(deny file-write* (subpath \"{store}/npm/_npx\"))");
+        let go = "go/pkg/mod/cache/download/golang.org/toolchain";
+        let go = format!("(deny file-write* (subpath \"{store}/{go}\"))");
         assert!(profile.contains(&map), "{profile}");
-        assert!(profile.find(&npx) > profile.find(&map));
+        assert!(profile.find(&go) > profile.find(&map));
 
         for off in [
             Config {
@@ -5078,16 +5095,16 @@ mod tests {
         };
         link("npm");
         link("cargo/registry");
-        std::fs::write(store.join("go-build"), "").unwrap();
         // Set by the user: elsewhere, and at the very path of a cache.
-        let deno = format!("DENO_DIR={}", store.join("deno").display());
+        let go = format!("GOPATH={}", store.join("go").display());
         let config = Config {
-            env_pass: vec!["GOPATH=/elsewhere".into(), deno.clone()],
+            env_pass: vec!["DENO_DIR=/elsewhere".into(), go.clone()],
             ..Config::default()
         };
         let config = crate::finalize_launch_config(config, &project, false)
             .unwrap()
             .config;
+        let _session = config.dependency_caches.session_caches();
 
         let mut cmd = Command::new("true");
         apply_child_env(&mut cmd, &config, None, None);
@@ -5109,18 +5126,12 @@ mod tests {
             review.lines().find(|l| l.contains(start)).unwrap_or("")
         };
         let caches = line("jail-owned dependency caches");
-        let variables = line("generated variables");
+        let variables = line("jail-owned dependency cache,");
 
         for (var, dir, used) in [
             ("YARN_GLOBAL_FOLDER", "yarn", true),
-            ("BUN_INSTALL_CACHE_DIR", "bun", true),
-            ("PIP_CACHE_DIR", "pip", true),
-            ("UV_CACHE_DIR", "uv", true),
-            ("npm_config_cache", "npm", false),
             ("CARGO_HOME", "cargo", false),
-            ("GOCACHE", "go-build", false),
             ("GOPATH", "go", false),
-            ("DENO_DIR", "deno", false),
         ] {
             let dir = store.join(dir).display().to_string();
             // Up to the closing quote or the next component.
@@ -5129,16 +5140,33 @@ mod tests {
                     !text[at + dir.len()..].starts_with(char::is_alphanumeric)
                 })
             };
-            let generated = env(var) == Some(dir.clone()) && var != "DENO_DIR";
+            let generated = env(var) == Some(dir.clone()) && var != "GOPATH";
             assert_eq!(generated, used, "{var} in the environment");
             assert_eq!(names(&profile), used, "{var} in the profile");
             assert_eq!(names(caches), used, "{var} in {caches}");
             assert_eq!(variables.contains(var), used, "{var} in {variables}");
         }
+        // For this launch only: in its temporary directory, never the store.
+        let session = macos_session_tmpdir_path().unwrap();
+        let variables = line("temporary directory");
+        for (var, dir, used) in [
+            ("GOCACHE", "go-build", true),
+            ("UV_CACHE_DIR", "uv", true),
+            ("DENO_DIR", "deno", false),
+            ("npm_config_cache", "npm", false),
+        ] {
+            let at = session.join("ai-jail-cache").join(dir);
+            let generated = env(var) == at.to_str().map(String::from);
+            assert_eq!(generated, used, "{var} in the environment");
+            assert_eq!(variables.contains(var), used, "{var} in {variables}");
+            let stored = store.join(dir).display().to_string();
+            assert!(!profile.contains(&stored), "{stored}");
+            assert!(!caches.contains(&stored), "{stored}");
+        }
         // Cargo was not moved, so its host `bin` is not needed on PATH.
         assert!(!env("PATH").unwrap().contains(host_bin.to_str().unwrap()));
-        assert_eq!(env("GOPATH").as_deref(), Some("/elsewhere"));
-        assert_eq!(env("DENO_DIR"), Some(deno["DENO_DIR=".len()..].into()));
+        assert_eq!(env("DENO_DIR").as_deref(), Some("/elsewhere"));
+        assert_eq!(env("GOPATH"), Some(go["GOPATH=".len()..].into()));
         for var in ["GOPATH", "DENO_DIR"] {
             assert!(
                 line(&format!("host environment variable {var} "))
@@ -5175,8 +5203,9 @@ mod tests {
                 .collect()
         };
         let pair = |name: &str, value: &str| vec![(name.into(), value.into())];
-        let store = "/nonexistent/data/ai-jail/cache/npm";
-        assert_eq!(npm(vec![]), pair("npm_config_cache", store));
+        let own = macos_session_tmpdir_path().unwrap();
+        let own = own.join("ai-jail-cache/npm").display().to_string();
+        assert_eq!(npm(vec![]), pair("npm_config_cache", &own));
         // Mapping the host's location keeps it.
         assert_eq!(
             npm(vec!["/nonexistent/npm".into()]),

@@ -1,6 +1,7 @@
 // End-to-end tests for dependency caches on macOS: package managers are
-// pointed at the jail-owned store, their downloads outlive a launch, nothing
-// else in the store is writable, and the network stays as it was.
+// pointed at the jail-owned store, their downloads outlive a launch and what
+// was built from them does not, nothing else in the store is writable, and the
+// network and the package managers' own settings stay as they were.
 //
 // macOS-only (requires sandbox-exec); tests skip gracefully when a
 // profile cannot be applied.
@@ -48,10 +49,18 @@ impl Tree {
     }
 
     fn run(&self, flags: &[&str], script: &str) -> Output {
+        self.run_command(Command::new(ai_jail()), flags, script)
+    }
+
+    fn run_command(
+        &self,
+        mut command: Command,
+        flags: &[&str],
+        script: &str,
+    ) -> Output {
         let _lock = SANDBOX_RUN_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut command = Command::new(ai_jail());
         command
             .args(["--no-status-bar", "--no-save-config", "--no-mise"])
             .arg("--exec")
@@ -86,18 +95,14 @@ fn write(path: &Path, content: &str, mode: u32) {
         .unwrap();
 }
 
-/// Every place a package manager writes to, as the jail and the host see it.
+/// Every place where downloads are kept, as the jail and the host see it.
 const DOWNLOADS: &[(&str, &str)] = &[
     ("$CARGO_HOME/registry", "cargo/registry"),
     ("$CARGO_HOME/git", "cargo/git"),
     ("$GOPATH/pkg/mod", "go/pkg/mod"),
-    ("$GOCACHE", "go-build"),
-    ("$npm_config_cache", "npm"),
-    ("$YARN_GLOBAL_FOLDER", "yarn"),
-    ("$BUN_INSTALL_CACHE_DIR", "bun"),
-    ("$PIP_CACHE_DIR", "pip"),
-    ("$UV_CACHE_DIR", "uv"),
-    ("$DENO_DIR", "deno"),
+    ("$GOPATH/pkg/sumdb", "go/pkg/sumdb"),
+    ("$npm_config_cache/_cacache", "npm/_cacache"),
+    ("$YARN_GLOBAL_FOLDER/cache", "yarn/cache"),
 ];
 
 #[test]
@@ -127,6 +132,44 @@ fn downloads_persist_in_the_jail_owned_store() {
     assert_eq!(assert_ok(&read), "cached\n".repeat(DOWNLOADS.len()));
 }
 
+/// These tools keep programs next to what they downloaded, so a later jail
+/// would run them.
+#[test]
+fn what_a_tool_builds_lasts_for_one_launch() {
+    require_any_sandbox!();
+    let tree = Tree::new("session");
+    let script = "for dir in \"$GOCACHE\" \"$UV_CACHE_DIR\" \"$DENO_DIR\" \
+                    \"$npm_config_cache\"; do \
+                    ls -A \"$dir\" | grep -v _cacache; \
+                    case \"$dir\" in \"$TMPDIR\"/*) ;; *) echo \"$dir\";; esac; \
+                    printf '#!/bin/sh\\necho ran\\n' > \"$dir/built\"; \
+                    chmod +x \"$dir/built\"; \"$dir/built\" || exit 1; \
+                  done; echo \"$GOCACHE\"";
+    for _ in 0..2 {
+        // The second launch finds nothing from the first one.
+        let output = tree.run(&[], script);
+        let stdout = assert_ok(&output);
+        let (ran, cache) = stdout.trim().rsplit_once('\n').unwrap();
+        assert_eq!(ran, "ran\nran\nran\nran");
+        assert!(!Path::new(cache).exists(), "{cache}");
+    }
+    let mut stored: Vec<_> = std::fs::read_dir(tree.store())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    stored.sort();
+    assert_eq!(stored, ["cargo", "go", "npm", "yarn"]);
+    assert!(!tree.store().join("npm/built").exists());
+
+    // Also when the command fails.
+    let output =
+        tree.run(&[], "touch \"$GOCACHE/built\"; echo $GOCACHE; exit 3");
+    assert_eq!(output.status.code(), Some(3));
+    let cache = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    assert!(cache.ends_with("/go-build"), "{cache}");
+    assert!(!Path::new(&cache).exists(), "{cache}");
+}
+
 #[test]
 fn nothing_else_in_the_store_is_writable() {
     require_any_sandbox!();
@@ -135,11 +178,14 @@ fn nothing_else_in_the_store_is_writable() {
         &[],
         "store=$(dirname \"$CARGO_HOME\"); \
          for file in \"$CARGO_HOME/config.toml\" \
-           \"$CARGO_HOME/credentials.toml\" \"$GOPATH/item\" \"$store/item\"; \
+           \"$CARGO_HOME/credentials.toml\" \"$GOPATH/item\" \
+           \"$store/npm/item\" \"$store/item\"; \
          do (echo x > \"$file\") 2>/dev/null && echo \"$file\"; done; \
-         for dir in \"$CARGO_HOME/bin\" \"$GOPATH/bin\" \"$store/other\"; \
+         for dir in \"$CARGO_HOME/bin\" \"$GOPATH/bin\" \"$GOPATH/pkg/bin\" \
+           \"$store/npm/_npx\" \"$YARN_GLOBAL_FOLDER/store\" \
+           \"$store/other\"; \
          do mkdir \"$dir\" 2>/dev/null && echo \"$dir\"; done; \
-         mv \"$CARGO_HOME\" \"$store/npm/cargo\" 2>/dev/null && echo moved; \
+         mv \"$CARGO_HOME\" \"$store/npm/_cacache\" 2>/dev/null && echo moved; \
          : > \"$CARGO_HOME/.package-cache\" && echo locked",
     );
     assert_eq!(assert_ok(&output).trim(), "locked");
@@ -152,17 +198,21 @@ fn the_store_keeps_dependencies_but_no_programs() {
     let tree = Tree::new("programs");
     let kept = [
         ("$GOPATH/pkg/mod/golang.org/x", "go/pkg/mod/golang.org/x"),
+        (
+            "$GOPATH/pkg/mod/cache/download/golang.org/x",
+            "go/pkg/mod/cache/download/golang.org/x",
+        ),
         ("$npm_config_cache/_cacache", "npm/_cacache"),
-        ("$UV_CACHE_DIR/archive-v0", "uv/archive-v0"),
-        ("$DENO_DIR/npm", "deno/npm"),
     ];
     let refused = [
         (
             "$GOPATH/pkg/mod/golang.org/toolchain@v0.0.1-go1.99.0",
             "go/pkg/mod/golang.org/toolchain@v0.0.1-go1.99.0",
         ),
-        ("$npm_config_cache/_npx", "npm/_npx"),
-        ("$UV_CACHE_DIR/binaries-v0", "uv/binaries-v0"),
+        (
+            "$GOPATH/pkg/mod/cache/download/golang.org/toolchain/@v",
+            "go/pkg/mod/cache/download/golang.org/toolchain/@v",
+        ),
     ];
     let make = |dirs: &[(&str, &str)]| -> String {
         dirs.iter()
@@ -171,8 +221,8 @@ fn the_store_keeps_dependencies_but_no_programs() {
     };
     // For one session, a tool can still be sent elsewhere.
     let script = format!(
-        "{}{}npm_config_cache=\"$TMPDIR/npm\"; \
-         mkdir -p \"$npm_config_cache/_npx\" && echo ok",
+        "{}{}GOPATH=\"$TMPDIR/go\"; \
+         mkdir -p \"$GOPATH/pkg/mod/golang.org/toolchain@v0\" && echo ok",
         make(&kept),
         make(&refused)
     );
@@ -199,6 +249,7 @@ fn a_link_in_the_store_does_not_move_the_grant() {
     require_any_sandbox!();
     for (link, target, kept) in [
         ("npm", "private", "[go cargo]"),
+        ("npm/_cacache", "private", "[go cargo]"),
         ("cargo/registry", "private", "[go npm]"),
         // Nothing there may stop the launch either.
         ("npm", "../xdg/ai-jail", "[go cargo]"),
@@ -279,29 +330,110 @@ fn an_explicit_location_wins() {
     }
 }
 
+/// Yarn can hard-link files from two directories into every project, so that a
+/// change in one project shows up in another one. All its installs create the
+/// first one, but need no file in it.
+#[test]
+fn yarn_shares_no_files_between_projects() {
+    require_any_sandbox!();
+    let tree = Tree::new("yarn");
+    let output = tree.run(
+        &[],
+        "cd \"$YARN_GLOBAL_FOLDER\"; \
+         mkdir -p index/00 index/ff && echo directories; \
+         (echo x > index/00/file.dat) 2>/dev/null && echo index; \
+         mkdir -p store/v1/00 2>/dev/null && echo store; true",
+    );
+    assert_eq!(assert_ok(&output).trim(), "directories");
+}
+
+/// ai-jail removes caches in the temporary directory by path, outside the
+/// sandbox. A jail must not be able to aim that somewhere else.
+#[test]
+fn cleanup_stays_in_the_temporary_directory() {
+    require_any_sandbox!();
+    let tree = Tree::new("cleanup");
+    let other = tree.root.join("other/ai-jail-cache/item");
+    write(&other, "", 0o600);
+    let output = tree.run(
+        &[
+            "--env",
+            &format!("OTHER={}", tree.root.join("other").display()),
+        ],
+        "touch \"$TMPDIR/item\" || exit 1; \
+         mv \"$TMPDIR\" moved 2>/dev/null && ln -s \"$OTHER\" \"$TMPDIR\" \
+           && echo moved; \
+         rm -rf \"$GOCACHE\" \"$(dirname \"$GOCACHE\")\"; \
+         ln -s \"$OTHER/ai-jail-cache\" \"$(dirname \"$GOCACHE\")\"; \
+         echo \"$GOCACHE\"",
+    );
+    let stdout = assert_ok(&output);
+    assert!(!stdout.contains("moved"), "{stdout}");
+    let cache = stdout.trim().strip_suffix("/go-build").unwrap();
+    assert!(cache.ends_with("/ai-jail-cache"), "{cache}");
+    assert!(!Path::new(cache).is_symlink(), "{cache}");
+    assert!(other.exists());
+}
+
+/// The directory is named after the process, which `exec` does not change.
+#[test]
+fn a_link_is_not_used_as_the_temporary_directory() {
+    require_any_sandbox!();
+    let tree = Tree::new("tmpdir-link");
+    let other = tree.root.join("other");
+    std::fs::create_dir(&other).unwrap();
+    let mut command = Command::new("/bin/sh");
+    command
+        .args([
+            "-c",
+            "link=\"$(getconf DARWIN_USER_TEMP_DIR)/ai-jail-$$\"; \
+             ln -s \"$OTHER\" \"$link\" && echo \"$link\"; exec \"$0\" \"$@\"",
+        ])
+        .arg(ai_jail())
+        .env("OTHER", &other);
+    let output = tree.run_command(
+        command,
+        &["--env", &format!("OTHER={}", other.display())],
+        "touch \"$TMPDIR/item\" \"$OTHER/item\" 2>/dev/null; \
+         echo \"[${GOCACHE-}]\"",
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let (link, cache) = stdout.trim().split_once('\n').unwrap();
+    std::fs::remove_file(link).unwrap();
+    assert_ok(&output);
+    assert_eq!(cache, "[]");
+    assert_eq!(std::fs::read_dir(&other).unwrap().count(), 0);
+}
+
 /// ai-jail says where a cache is. Which package manager runs, at which
 /// version, and what happens when it does not match stay with the project.
 #[test]
 fn package_managers_keep_their_own_settings() {
     require_any_sandbox!();
     let tree = Tree::new("policy");
-    let names = |flags: &[&str]| -> Vec<String> {
-        let output = tree.run(flags, "env | cut -d= -f1 | sort");
-        let names = assert_ok(&output);
-        names.lines().map(String::from).collect()
+    // Names and values, except for the directory that every launch gets.
+    let env = |flags: &[&str]| -> Vec<String> {
+        let output = tree.run(flags, "env | grep -v ^TMPDIR= | sort");
+        let env = assert_ok(&output);
+        env.lines().map(String::from).collect()
     };
-    let without = names(&["--no-toolchains"]);
-    let mut added = names(&[]);
-    added.retain(|name| !without.contains(name));
+    let without = env(&["--no-toolchains"]);
+    let with = env(&[]);
+    let changed: Vec<_> =
+        without.iter().filter(|line| !with.contains(line)).collect();
+    assert!(changed.is_empty(), "{changed:?}");
+    let added: Vec<_> = with
+        .iter()
+        .filter(|line| !without.contains(line))
+        .map(|line| line.split_once('=').unwrap().0)
+        .collect();
     assert_eq!(
         added,
         [
-            "BUN_INSTALL_CACHE_DIR",
             "CARGO_HOME",
             "DENO_DIR",
             "GOCACHE",
             "GOPATH",
-            "PIP_CACHE_DIR",
             "UV_CACHE_DIR",
             "YARN_GLOBAL_FOLDER",
             "npm_config_cache",
@@ -383,7 +515,7 @@ fn a_dry_run_names_the_caches_without_creating_them() {
     let tree = Tree::new("dry-run");
     let output = tree.run(&["--dry-run"], "true");
     let stdout = assert_ok(&output);
-    for dir in ["cargo/registry", "go/pkg", "npm"] {
+    for dir in ["cargo/registry", "go/pkg/mod", "npm/_cacache"] {
         let rule = format!(
             "(allow file-read* file-write* (subpath \"{}\"))",
             tree.store().join(dir).display()
@@ -398,7 +530,10 @@ fn a_dry_run_names_the_caches_without_creating_them() {
     let output = tree.run(&["--dry-run"], "true");
     let stdout = assert_ok(&output);
     let store = tree.store().display().to_string();
-    assert!(stdout.contains(&format!("{store}/go/pkg\"")), "{stdout}");
+    assert!(
+        stdout.contains(&format!("{store}/go/pkg/mod\"")),
+        "{stdout}"
+    );
     assert!(!stdout.contains(&format!("{store}/npm")), "{stdout}");
 }
 
