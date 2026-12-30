@@ -544,24 +544,40 @@ impl<'a> IoLoop<'a> {
         std::ops::ControlFlow::Continue(())
     }
 
-    /// Drain any remaining bytes on POLLHUP/POLLERR, render the final
-    /// state, and reset the scroll region. The loop exits after this.
+    /// Drain any remaining bytes on POLLHUP/POLLERR so final output
+    /// reaches the terminal before the loop exits.
     fn drain_on_hup(&mut self, buf: &mut [u8]) {
         loop {
             match nix::unistd::read(self.master_raw, buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    self.parser.process(&buf[..n]);
+                    let _ = self.handle_master_read(&buf[..n]);
                 }
             }
         }
-        let screen = self.parser.screen();
-        let diff = screen.state_diff(&self.prev_screen);
-        write_all_raw(self.stdout, &diff);
-        write_all_raw(self.stdout, b"\x1b[r");
-        if self.status_bar {
+        if self.status_bar && self.pending_redraw {
             crate::statusbar::redraw();
+            self.pending_redraw = false;
         }
+    }
+
+    /// Clear the scroll region installed for the status bar using an
+    /// explicit DECSTBM reset followed by absolute CUP from vt100.
+    ///
+    /// Because `prime_terminal()` homed the real terminal at startup,
+    /// vt100's cursor matches the real terminal when the status bar is
+    /// active. Running this before `output::terminal_reset()` ensures
+    /// terminals where DECSC/DECRC (`\x1b7`/`\x1b8`) also save and restore
+    /// scroll margins (see macOS note above) save full-screen margins
+    /// instead of restoring the restricted status-bar region.
+    fn reset_status_bar_scroll_region(&self) {
+        if !self.status_bar {
+            return;
+        }
+        let (row, col) = self.parser.screen().cursor_position();
+        write_all_raw(self.stdout, b"\x1b[r");
+        let seq = format!("\x1b[{};{}H", row + 1, col + 1);
+        write_all_raw(self.stdout, seq.as_bytes());
     }
 
     /// Deliver a lone Escape key after a short grace period for a
@@ -604,6 +620,7 @@ fn suspend_with_child(
     if state.appearance.mode_enabled {
         write_all_raw(state.stdout, b"\x1b[?2031l");
     }
+    state.reset_status_bar_scroll_region();
     crate::output::terminal_reset();
 
     // Stop only our process. With a direct foreground shell job, this is
@@ -782,6 +799,7 @@ fn io_loop(
         // unsolicited light/dark notifications into the next shell.
         write_all_raw(nix::libc::STDOUT_FILENO, b"\x1b[?2031l");
     }
+    state.reset_status_bar_scroll_region();
     // Defensive terminal-mode reset (issue #40). The raw-mode guard
     // restores termios separately on Drop.
     crate::output::terminal_reset();
@@ -3708,5 +3726,111 @@ mod tests {
         // after set_scroll_region — complete CSI, ends at ground.
         assert!(ends_at_ground_state(b"\x1b[12;1H"));
         assert!(ends_at_ground_state(b"\x1b[1;80H"));
+    }
+
+    #[test]
+    fn drain_on_hup_without_status_bar_preserves_host_cursor_position() {
+        let (master_read, master_write) = nix::unistd::pipe().unwrap();
+        let (out_read, out_write) = nix::unistd::pipe().unwrap();
+
+        let mut io = super::IoLoop::new(
+            master_read.as_raw_fd(),
+            24,
+            80,
+            None,
+            false,
+            false,
+            false,
+        );
+        io.stdout = out_write.as_raw_fd();
+
+        // Simulate a host terminal whose cursor is already partway down the
+        // screen before the child runs (no status bar => prime_terminal did
+        // not clear or home the screen).
+        let mut host = vt100::Parser::new(24, 80, 0);
+        host.process(b"\x1b[15;1H");
+        assert_eq!(host.screen().cursor_position(), (14, 0));
+
+        let _ = io.handle_master_read(b"Select [q]: q\r\n");
+        super::write_all_raw(master_write.as_raw_fd(), b"bye\r\n");
+        drop(master_write);
+
+        let mut buf = [0u8; 256];
+        io.drain_on_hup(&mut buf);
+        drop(out_write);
+
+        let mut captured = Vec::new();
+        let mut chunk = [0u8; 256];
+        loop {
+            match nix::unistd::read(out_read.as_raw_fd(), &mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => captured.extend_from_slice(&chunk[..n]),
+            }
+        }
+        host.process(&captured);
+
+        assert_eq!(
+            host.screen().cursor_position(),
+            (16, 0),
+            "drain_on_hup without status bar must keep host cursor after child output"
+        );
+        assert_eq!(host.screen().rows(0, 80).nth(14).unwrap(), "Select [q]: q");
+        assert_eq!(host.screen().rows(0, 80).nth(15).unwrap(), "bye");
+    }
+
+    #[test]
+    fn reset_status_bar_scroll_region_uses_cup_when_active_and_noop_otherwise()
+    {
+        let (master_read, _master_write) = nix::unistd::pipe().unwrap();
+        let (out_read, out_write) = nix::unistd::pipe().unwrap();
+        let mut io = super::IoLoop::new(
+            master_read.as_raw_fd(),
+            24,
+            80,
+            None,
+            false,
+            false,
+            true,
+        );
+        io.stdout = out_write.as_raw_fd();
+        let _ = io.handle_master_read(b"line1\r\nline2\r\nhello");
+
+        // Drain handle_master_read output so we inspect only the exit reset.
+        let mut drain = [0u8; 256];
+        let _ = nix::unistd::read(out_read.as_raw_fd(), &mut drain);
+
+        io.reset_status_bar_scroll_region();
+        drop(out_write);
+
+        let mut captured = Vec::new();
+        let mut chunk = [0u8; 64];
+        loop {
+            match nix::unistd::read(out_read.as_raw_fd(), &mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => captured.extend_from_slice(&chunk[..n]),
+            }
+        }
+        assert_eq!(captured, b"\x1b[r\x1b[3;6H");
+
+        // Without status bar, vt100 does not know the host terminal's starting
+        // row, so reset_status_bar_scroll_region must emit nothing.
+        let (out_read2, out_write2) = nix::unistd::pipe().unwrap();
+        let mut io_no_bar = super::IoLoop::new(
+            master_read.as_raw_fd(),
+            24,
+            80,
+            None,
+            false,
+            false,
+            false,
+        );
+        io_no_bar.stdout = out_write2.as_raw_fd();
+        let _ = io_no_bar.handle_master_read(b"hello\r\n");
+        let _ = nix::unistd::read(out_read2.as_raw_fd(), &mut drain);
+        io_no_bar.reset_status_bar_scroll_region();
+        drop(out_write2);
+
+        let n = nix::unistd::read(out_read2.as_raw_fd(), &mut chunk).unwrap();
+        assert_eq!(n, 0);
     }
 }

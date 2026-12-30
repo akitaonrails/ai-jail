@@ -191,7 +191,13 @@ pub fn escape_control_bytes(s: &str) -> String {
 /// The sequence takes the terminal back to a sane state without
 /// clearing the screen or scrollback.
 const TERMINAL_RESET_SEQ: &str = concat!(
-    // Exit alt-screen (no-op if not on it; also restores main).
+    // Save the active screen's cursor before leaving alt-screen: terminals
+    // (including xterm and vt100) still run DECRC for ?1049l when already on
+    // the primary screen, which would jump to a stale saved cursor or (1, 1).
+    // On terminals with per-screen saved cursors, saving on the alt screen
+    // leaves the primary screen's saved cursor intact for ?1049l to restore.
+    "\x1b7",
+    // Exit alt-screen (restores primary cursor if we were on alt-screen).
     "\x1b[?1049l",
     // Disable bracketed paste.
     "\x1b[?2004l",
@@ -205,12 +211,14 @@ const TERMINAL_RESET_SEQ: &str = concat!(
     // the SGR reset: a terminal that misreads it as SGR 4 (underline)
     // has that undone below.
     "\x1b[>4m",
+    // Reset scroll region without leaving the cursor at (1, 1): DECSTBM
+    // (\x1b[r) always moves the cursor home, so bracket it with DECSC/DECRC.
+    // Kept before the SGR reset because DECRC also restores saved SGR.
+    "\x1b7\x1b[r\x1b8",
     // Make the cursor visible again.
     "\x1b[?25h",
     // Reset SGR (colors/attrs).
     "\x1b[0m",
-    // Reset scroll region.
-    "\x1b[r",
 );
 
 /// Write the terminal reset sequence to stdout. No-op when stdout
@@ -314,6 +322,71 @@ mod tests {
     fn terminal_reset_seq_restores_cursor_visibility_and_sgr() {
         assert!(TERMINAL_RESET_SEQ.contains("\x1b[?25h"));
         assert!(TERMINAL_RESET_SEQ.contains("\x1b[0m"));
+    }
+
+    #[test]
+    fn terminal_reset_seq_preserves_cursor_position_and_resets_scroll_region() {
+        let mut parser = vt100::Parser::new(24, 80, 0);
+        // Set a restricted scroll region, non-default SGR, hidden cursor,
+        // and position the cursor away from (1, 1).
+        parser.process(b"\x1b[1;10r\x1b[15;8H\x1b[31m\x1b[?25l");
+        assert_eq!(parser.screen().cursor_position(), (14, 7));
+
+        parser.process(TERMINAL_RESET_SEQ.as_bytes());
+
+        assert_eq!(
+            parser.screen().cursor_position(),
+            (14, 7),
+            "terminal reset must not home the cursor to (1, 1)"
+        );
+        assert_eq!(
+            parser.screen().fgcolor(),
+            vt100::Color::Default,
+            "SGR reset must still clear colors after restoring the cursor"
+        );
+        assert!(!parser.screen().hide_cursor());
+
+        // Verify the scroll region really was reset to full height: a newline
+        // at row 10 advances to row 11 instead of staying pinned at margin 10.
+        parser.process(b"\x1b[10;1H\n");
+        assert_eq!(
+            parser.screen().cursor_position(),
+            (10, 0),
+            "scroll region must be reset to full screen"
+        );
+    }
+
+    #[test]
+    fn terminal_reset_seq_ignores_stale_primary_saved_cursor() {
+        let mut parser = vt100::Parser::new(24, 80, 0);
+        // Simulate a prior TUI leaving a stale saved cursor near the top of
+        // the primary screen before more lines were printed below.
+        parser.process(b"\x1b[2;1H\x1b7\x1b[16;4H");
+        assert_eq!(parser.screen().cursor_position(), (15, 3));
+
+        parser.process(TERMINAL_RESET_SEQ.as_bytes());
+
+        assert_eq!(
+            parser.screen().cursor_position(),
+            (15, 3),
+            "terminal reset on primary screen must not jump to a stale saved cursor"
+        );
+    }
+
+    #[test]
+    fn terminal_reset_seq_restores_primary_cursor_after_alt_screen_crash() {
+        let mut parser = vt100::Parser::new(24, 80, 0);
+        parser.process(b"\x1b[18;5H\x1b[?1049h\x1b[2;3H");
+        assert!(parser.screen().alternate_screen());
+
+        parser.process(TERMINAL_RESET_SEQ.as_bytes());
+
+        assert!(!parser.screen().alternate_screen());
+        assert_eq!(
+            parser.screen().cursor_position(),
+            (17, 4),
+            "exiting alt screen during reset must keep the primary cursor"
+        );
     }
 
     #[test]
