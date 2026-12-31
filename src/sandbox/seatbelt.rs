@@ -5101,10 +5101,9 @@ mod tests {
             env_pass: vec!["DENO_DIR=/elsewhere".into(), go.clone()],
             ..Config::default()
         };
-        let config = crate::finalize_launch_config(config, &project, false)
-            .unwrap()
-            .config;
-        let _session = config.dependency_caches.session_caches();
+        let launch =
+            crate::finalize_launch_config(config, &project, false).unwrap();
+        let config = launch.config.clone();
 
         let mut cmd = Command::new("true");
         apply_child_env(&mut cmd, &config, None, None);
@@ -7142,6 +7141,7 @@ mod tests {
 
     #[test]
     fn build_sets_child_tmpdir_to_session_dir() {
+        let _env = ENV_LOCK.lock().unwrap();
         let Some(root) = validated_macos_tmpdir() else {
             return;
         };

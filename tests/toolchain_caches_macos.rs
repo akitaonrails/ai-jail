@@ -7,9 +7,12 @@
 // profile cannot be applied.
 #![cfg(target_os = "macos")]
 
+use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::time::Duration;
 
 mod common;
 
@@ -85,6 +88,123 @@ impl Tree {
 impl Drop for Tree {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// A script for `sh -c` that becomes ai-jail. It prints the temporary directory
+/// of that launch first, which is named after the process: `exec` keeps the id.
+/// An earlier process with the same one can have left a directory there.
+fn exec_with_tmpdir(before: &str) -> String {
+    format!(
+        "tmpdir=\"$(getconf DARWIN_USER_TEMP_DIR)ai-jail-$$\"; \
+         rm -rf \"$tmpdir\"; echo \"$tmpdir\"; {before} exec \"$0\" \"$@\""
+    )
+}
+
+/// A first run with a harness, at a terminal that `script` provides.
+struct Onboarding {
+    child: Child,
+    output: Receiver<String>,
+    /// What was printed since the last answer.
+    text: String,
+    tmpdir: PathBuf,
+}
+
+impl Onboarding {
+    fn start(tree: &Tree, term: &str, args: &[&str]) -> Self {
+        let bin = tree.root.join("bin");
+        let harness = "#!/bin/sh\n[ -d \"$GOCACHE\" ] && echo started\n";
+        write(&bin.join("claude"), harness, 0o755);
+        let mut child = Command::new("/usr/bin/script")
+            .args(["-q", "/dev/null", "/bin/sh", "-c"])
+            .arg(exec_with_tmpdir("stty cols 120 rows 45;"))
+            .arg(ai_jail())
+            .args(["--no-status-bar", "--no-github"])
+            .args(args)
+            .current_dir(tree.root.join("project"))
+            .env_clear()
+            .env("HOME", tree.home())
+            .env("XDG_CONFIG_HOME", tree.root.join("xdg"))
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("TERM", term)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let (sender, output) = channel();
+        std::thread::spawn(move || {
+            let mut buffer = [0; 4096];
+            while let Ok(read @ 1..) = stdout.read(&mut buffer) {
+                let text = String::from_utf8_lossy(&buffer[..read]);
+                let _ = sender.send(text.into_owned());
+            }
+        });
+        let mut run = Self {
+            child,
+            output,
+            text: String::new(),
+            tmpdir: PathBuf::new(),
+        };
+        run.wait_for(&["\n"]);
+        let (tmpdir, rest) = run.text.split_once('\n').unwrap();
+        run.tmpdir = tmpdir.trim().into();
+        run.text = rest.into();
+        run
+    }
+
+    /// The plain prompts, up to the last one. The launch is prepared by then.
+    fn up_to(tree: &Tree, args: &[&str], last: &str) -> Self {
+        let mut run = Self::start(tree, "dumb", args);
+        loop {
+            run.wait_for(&["[y/N/q] ", "cancel [q]: ", last]);
+            if run.text.contains(last) {
+                break;
+            }
+            run.answer("\n");
+        }
+        assert!(run.tmpdir.join("ai-jail-cache/go-build").is_dir());
+        run
+    }
+
+    /// Read on. False at the end of the output.
+    fn read(&mut self) -> bool {
+        match self.output.recv_timeout(Duration::from_secs(20)) {
+            Ok(more) => self.text += &more,
+            Err(RecvTimeoutError::Disconnected) => return false,
+            Err(RecvTimeoutError::Timeout) => {
+                panic!("still waiting after {}", self.text)
+            }
+        }
+        true
+    }
+
+    fn wait_for(&mut self, texts: &[&str]) {
+        while !texts.iter().any(|text| self.text.contains(text)) {
+            assert!(self.read(), "none of {texts:?} in {}", self.text);
+        }
+    }
+
+    fn answer(&mut self, input: &str) {
+        self.text.clear();
+        let mut stdin = self.child.stdin.as_ref().unwrap();
+        stdin.write_all(input.as_bytes()).unwrap();
+    }
+
+    /// The exit code. Nothing of the launch may be left by then.
+    fn finish(mut self) -> (Option<i32>, String) {
+        while self.read() {}
+        let code = self.child.wait().unwrap().code();
+        assert!(!self.tmpdir.exists(), "{:?}: {}", self.tmpdir, self.text);
+        (code, std::mem::take(&mut self.text))
+    }
+}
+
+/// A test that fails half way must not leave it waiting for an answer.
+impl Drop for Onboarding {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -375,7 +495,91 @@ fn cleanup_stays_in_the_temporary_directory() {
     assert!(other.exists());
 }
 
-/// The directory is named after the process, which `exec` does not change.
+/// Refused after the caches were created and before a command starts.
+const REFUSED: &[&str] =
+    &["--allow-host", "a.test", "--egress-log", "/nonexistent/log"];
+
+/// Onboarding prepares the launch, caches included, for the user to review.
+#[test]
+fn onboarding_leaves_no_session_caches_behind() {
+    require_any_sandbox!();
+    let _lock = SANDBOX_RUN_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let refused = [REFUSED, &["claude"]].concat();
+    let launch = "launch once [o], cancel [q]: ";
+    let save = "Save this project profile? [y/N] ";
+    for (args, last, answer, code) in [
+        (&["claude"][..], launch, "q\n", 130),
+        (&["configure", "claude"], save, "n\n", 130),
+        (&["configure", "claude"], save, "y\n", 0),
+        (&refused, launch, "o\n", 1),
+        // The caches are there for as long as the harness runs.
+        (&["--no-network", "claude"], launch, "o\n", 0),
+    ] {
+        let tree = Tree::new("onboarding");
+        let mut run = Onboarding::up_to(&tree, args, last);
+        run.answer(answer);
+        let (exit, text) = run.finish();
+        assert_eq!(exit, Some(code), "{args:?} {answer:?}: {text}");
+        let started = args.contains(&"--no-network");
+        assert_eq!(text.contains("started\r\n"), started, "{text}");
+    }
+
+    // Full screen: discard, save only, and a launch that is refused.
+    for (args, keys, code) in [
+        (
+            &["claude"][..],
+            &[("Configure ", "q"), ("Discard ", "d")][..],
+            130,
+        ),
+        (
+            &["claude"],
+            &[
+                ("Configure ", "q"),
+                ("Discard ", "s"),
+                ("OPEN GitHub ", "\t\r"),
+            ],
+            0,
+        ),
+        (
+            &refused,
+            &[("Configure ", "s"), ("OPEN GitHub ", "\t\r")],
+            1,
+        ),
+    ] {
+        let tree = Tree::new("onboarding-screen");
+        let mut run = Onboarding::start(&tree, "xterm", args);
+        for (text, key) in keys {
+            run.wait_for(&[text]);
+            run.answer(key);
+        }
+        let (exit, text) = run.finish();
+        assert_eq!(exit, Some(code), "{args:?} {keys:?}: {text}");
+        // Unlike the first one, the others prepared the launch.
+        assert_eq!(tree.store().join("npm/_cacache").is_dir(), code != 130);
+    }
+}
+
+#[test]
+fn a_refused_launch_leaves_no_session_caches_behind() {
+    require_any_sandbox!();
+    // The second one is refused before that.
+    let missing = &["--allow-host", "a.test", "--secret", "MISSING=a.test"];
+    for (flags, created) in [(REFUSED, true), (missing, false)] {
+        let tree = Tree::new("refused");
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", &exec_with_tmpdir("")]).arg(ai_jail());
+        let output = tree.run_command(command, flags, "echo started");
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert_eq!(tree.store().join("npm/_cacache").is_dir(), created);
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let tmpdir = stdout.trim();
+        assert!(tmpdir.contains("/ai-jail-"), "{tmpdir}");
+        assert!(!Path::new(tmpdir).exists(), "{tmpdir}");
+    }
+}
+
 #[test]
 fn a_link_is_not_used_as_the_temporary_directory() {
     require_any_sandbox!();
@@ -384,11 +588,7 @@ fn a_link_is_not_used_as_the_temporary_directory() {
     std::fs::create_dir(&other).unwrap();
     let mut command = Command::new("/bin/sh");
     command
-        .args([
-            "-c",
-            "link=\"$(getconf DARWIN_USER_TEMP_DIR)/ai-jail-$$\"; \
-             ln -s \"$OTHER\" \"$link\" && echo \"$link\"; exec \"$0\" \"$@\"",
-        ])
+        .args(["-c", &exec_with_tmpdir("ln -s \"$OTHER\" \"$tmpdir\";")])
         .arg(ai_jail())
         .env("OTHER", &other);
     let output = tree.run_command(

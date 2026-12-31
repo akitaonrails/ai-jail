@@ -722,13 +722,15 @@ fn already_writable(
             .any(|map| path.starts_with(resolve(&config::map_source(map))))
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct FinalizedLaunch {
     pub(crate) config: config::Config,
     secrets: Vec<secret::SecretBinding>,
     github_warning: Option<&'static str>,
     restricted_ssh: Option<ssh_restricted::Plan>,
     pub(crate) reviewed_forge: ReviewedForge,
+    /// Removed with this value: when the launch ends, fails or is cancelled.
+    _session_caches: sandbox::cache_redirect::SessionCaches,
 }
 
 #[derive(Clone, Debug)]
@@ -911,9 +913,6 @@ pub(crate) fn finalize_launch_config_with_ssh(
         entries.extend(config.env_pass);
         config.env_pass = entries;
     }
-    // After the env files, so that a cache location set in one is kept.
-    config.dependency_caches =
-        sandbox::cache_redirect::plan(&config, project, dry_run);
     if config.agent_state_enabled() {
         let harnesses: Vec<String> = config
             .effective_harnesses()
@@ -956,12 +955,18 @@ pub(crate) fn finalize_launch_config_with_ssh(
         None
     };
     let secrets = prepare_secrets(&mut config)?;
+    // Last, because it creates directories, and the steps above can fail or
+    // wait for the user. A cache location set in an env file is kept.
+    let (dependency_caches, session_caches) =
+        sandbox::cache_redirect::plan(&config, project, dry_run);
+    config.dependency_caches = dependency_caches;
     Ok(FinalizedLaunch {
         config,
         secrets,
         github_warning: github.warning,
         restricted_ssh,
         reviewed_forge: ReviewedForge::Unreviewed,
+        _session_caches: session_caches,
     })
 }
 
@@ -2270,10 +2275,6 @@ fn run(
             },
         )?,
     };
-    // From here on, the caches that are not kept go when this function returns,
-    // whether or not the command starts. A dry run created none.
-    let _session_caches = (!cli.dry_run)
-        .then(|| finalized.config.dependency_caches.session_caches());
     let mut launch_runner = LaunchRunner::new(finalized);
     let effective_limits = checked_limits(launch_runner.config(), &store)?;
     if let Some(warning) = launch_runner.github_warning() {

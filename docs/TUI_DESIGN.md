@@ -227,8 +227,10 @@ device access.
   unchanged. A changed or first-run draft opens the unsaved-changes dialog;
   keeping the draft is the default, discard is explicit, and `Save changes`
   persists without launching a jail.
-- Cancellation writes no onboarding grants and starts no harness. Terminal
-  state is restored on success, cancellation, validation failure, and panic.
+- Cancellation writes no onboarding grants and starts no harness. Without a
+  launch, the session caches prepared for the review on macOS are removed.
+  Terminal state is restored on success, cancellation, validation failure, and
+  panic.
 
 ## Advanced CLI/config-only controls
 

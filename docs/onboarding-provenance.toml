@@ -40,7 +40,7 @@ enforced_by = [
   "src/sandbox/cache_redirect.rs::plan",
   "src/sandbox/cache_redirect.rs::writable_paths",
   "src/sandbox/cache_redirect.rs::blocked_paths",
-  "src/sandbox/cache_redirect.rs::session_caches",
+  "src/sandbox/cache_redirect.rs::SessionCaches",
   "src/onboarding.rs::dependency_grant",
   "src/onboarding.rs::render_effective_access_with_forge",
 ]

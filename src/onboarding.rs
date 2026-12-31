@@ -508,7 +508,7 @@ impl Selection {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct ProposedProfile {
     pub(crate) grants: Config,
     pub(crate) approved_env_names: Vec<String>,
@@ -550,7 +550,7 @@ pub(crate) struct PreparedDisplay {
     pub(crate) has_open_authority: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct PreparedProfile {
     pub(crate) profile: ProposedProfile,
     #[cfg(test)]
@@ -3435,7 +3435,8 @@ mod tests {
             &places,
             true,
             |_| None,
-        );
+        )
+        .0;
         config.env_pass.clear();
         let review = review_of(&config, None);
         let has = |line: &str| {
@@ -3529,7 +3530,10 @@ mod tests {
         let store = review_store(&base, &project);
         let global = Config::default();
         let constraints = Config::default();
-        let cli = crate::cli::CliArgs::default();
+        let cli = crate::cli::CliArgs {
+            dry_run: true,
+            ..Default::default()
+        };
         let requests = crate::integration::RequestSet::default();
         let context = EffectiveContext {
             global: &global,
@@ -3583,7 +3587,10 @@ mod tests {
         std::fs::create_dir_all(&project).unwrap();
         let global = Config::default();
         let constraints = Config::default();
-        let cli = crate::cli::CliArgs::default();
+        let cli = crate::cli::CliArgs {
+            dry_run: true,
+            ..Default::default()
+        };
         let requests = crate::integration::RequestSet::default();
         let store =
             crate::config_store::StorePaths::discover(&project).unwrap();

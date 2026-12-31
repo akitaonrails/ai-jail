@@ -106,8 +106,6 @@ const BLOCKED: &[(&str, &str)] = &[
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct CachePlan {
     caches: Vec<Cache>,
-    /// Where the caches for this launch only are, if it has any.
-    session: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,11 +163,6 @@ impl CachePlan {
             })
             .collect()
     }
-
-    /// Keep the result until the launch ends.
-    pub(crate) fn session_caches(&self) -> SessionCaches {
-        SessionCaches(self.session.clone())
-    }
 }
 
 impl Cache {
@@ -204,15 +197,21 @@ impl Cache {
     }
 }
 
-/// Removes the caches that are for one launch only.
+/// Owns the caches that are for one launch only, and removes them when the
+/// launch ends or is given up before that. [`plan`] makes it before the first
+/// of them, and it goes wherever the prepared launch goes. It cannot be cloned.
+#[derive(Debug, Default)]
 pub(crate) struct SessionCaches(Option<PathBuf>);
 
 impl Drop for SessionCaches {
     fn drop(&mut self) {
-        if let Some(dir) = &self.0
-            && let Err(e) = clear(dir)
-        {
+        let Some(dir) = &self.0 else { return };
+        if let Err(e) = clear(dir) {
             output::warn(&format!("Cannot remove {}: {e}", dir.display()));
+        }
+        // The temporary directory around them, unless something else is in it.
+        if let Some(tmpdir) = dir.parent() {
+            let _ = std::fs::remove_dir(tmpdir);
         }
     }
 }
@@ -233,9 +232,9 @@ pub(crate) fn plan(
     config: &Config,
     project: &Path,
     dry_run: bool,
-) -> CachePlan {
+) -> (CachePlan, SessionCaches) {
     if !cfg!(target_os = "macos") || !super::toolchains_apply(config) {
-        return CachePlan::default();
+        return Default::default();
     }
     // npm reads its variable in any case, and upper case is the usual one.
     let host_env = |var: &str| {
@@ -273,7 +272,7 @@ pub(crate) fn plan_in(
     places: &Places,
     dry_run: bool,
     host_env: impl Fn(&str) -> Option<OsString>,
-) -> CachePlan {
+) -> (CachePlan, SessionCaches) {
     let Places {
         home,
         store,
@@ -299,11 +298,15 @@ pub(crate) fn plan_in(
     }
     // The temporary directory is named after the process, so an earlier launch
     // that did not end cleanly can have left its caches there.
+    let mut session_caches = SessionCaches::default();
     if let Some(dir) = session
         && !dry_run
-        && !usable(dir, clear(dir))
     {
-        caches.retain(|cache| !cache.in_session());
+        if usable(dir, clear(dir)) {
+            session_caches = SessionCaches(Some(dir.clone()));
+        } else {
+            caches.retain(|cache| !cache.in_session());
+        }
     }
     caches.retain(|cache| usable(&cache.dir, cache.prepare(dry_run)));
     // After creating them, because a glob matches only what exists.
@@ -314,10 +317,7 @@ pub(crate) fn plan_in(
             .iter()
             .any(|path| closed.iter().any(|dir| path.starts_with(dir)))
     });
-    let session = session
-        .clone()
-        .filter(|_| caches.iter().any(Cache::in_session));
-    CachePlan { caches, session }
+    (CachePlan { caches }, session_caches)
 }
 
 /// What the user makes read-only or denies, as the profile will: with globs
@@ -496,7 +496,7 @@ mod tests {
         let project = Path::new("/nonexistent/project");
         let places =
             places(HOME.as_ref(), store.as_ref(), SESSION_ROOT.as_ref());
-        plan_in(config, project, &places, true, |_| None)
+        plan_in(config, project, &places, true, |_| None).0
     }
 
     fn planned(config: &Config) -> CachePlan {
@@ -591,7 +591,7 @@ mod tests {
 
         let places = places(&root, &store, &root.join("session"));
         let run = |dry_run| {
-            plan_in(&Config::default(), &root, &places, dry_run, |_| None)
+            plan_in(&Config::default(), &root, &places, dry_run, |_| None).0
         };
         let dry = run(true);
         assert!(!store.join("yarn").exists());
@@ -642,13 +642,12 @@ mod tests {
         };
         run(&Config::default(), true);
         assert!(built.exists());
-        let plan = run(&Config::default(), false);
+        let (_, owner) = run(&Config::default(), false);
         assert!(!built.exists());
-        let guard = plan.session_caches();
         for file in ["go-build/built", "npm/_npx", "npm/_cacache/item"] {
             std::fs::write(session.join(file), "").unwrap();
         }
-        drop(guard);
+        drop(owner);
         assert!(!session.exists());
         // The link was removed, not what it leads to.
         let npm = root.join("ai-jail/cache/npm");
@@ -660,12 +659,13 @@ mod tests {
         std::fs::create_dir(&other).unwrap();
         std::fs::write(other.join("item"), "").unwrap();
         std::os::unix::fs::symlink(&other, &session).unwrap();
-        run(&Config::default(), false);
-        assert!(!session.is_symlink());
+        let (_, owner) = run(&Config::default(), false);
+        assert!(session.is_dir() && !session.is_symlink());
+        drop(owner);
         assert!(other.join("item").exists());
 
-        // Nothing to remove when no tool uses it, and no cache when what an
-        // earlier launch left cannot be removed.
+        // Nothing is created when no tool uses it, and no tool uses it when
+        // what an earlier launch left cannot be removed.
         let config = Config {
             env_pass: [&NOT_KEPT[..], &["npm_config_cache"]]
                 .concat()
@@ -674,16 +674,42 @@ mod tests {
                 .collect(),
             ..Config::default()
         };
-        assert_eq!(run(&config, false).session, None);
+        let (_, owner) = run(&config, false);
         assert!(!session.exists());
+        drop(owner);
         std::fs::write(&session, "").unwrap();
-        let plan = run(&Config::default(), false);
+        let (plan, owner) = run(&Config::default(), false);
         assert_eq!(all_names(&plan), plan.store_names());
         assert_eq!(
             plan.store_names(),
             ["CARGO_HOME", "GOPATH", "YARN_GLOBAL_FOLDER"]
         );
-        assert_eq!(plan.session, None);
+        drop(owner);
+        assert!(session.is_file());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn an_empty_temporary_directory_goes_with_the_caches() {
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("ai-jail-cache-tmpdir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let tmpdir = root.join("tmp");
+        let session = tmpdir.join("caches");
+        let places = places(&root, &root.join("ai-jail/cache"), &session);
+        for used in [false, true] {
+            let config = Config::default();
+            let (_, owner) = plan_in(&config, &root, &places, false, |_| None);
+            assert!(session.join("go-build").is_dir());
+            if used {
+                std::fs::write(tmpdir.join("item"), "").unwrap();
+            }
+            drop(owner);
+            assert!(!session.exists());
+            assert_eq!(tmpdir.exists(), used);
+        }
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -699,7 +725,7 @@ mod tests {
             // The globs match on the first launch as well.
             let _ = std::fs::remove_dir_all(&store);
             let places = places(&root, &store, &root.join("session"));
-            all_names(&plan_in(&config, &root, &places, false, |_| None))
+            all_names(&plan_in(&config, &root, &places, false, |_| None).0)
         };
         let deny = |path: &str, except: &str| Config {
             deny_paths: vec![store.join(path)],
@@ -798,6 +824,7 @@ mod tests {
             let home = Path::new(HOME);
             let places = places(home, ROOT.as_ref(), SESSION_ROOT.as_ref());
             plan_in(&config, home, &places, true, host)
+                .0
                 .store_names()
                 .contains(&"GOPATH")
         };
