@@ -1,7 +1,7 @@
 # Maintainer: AkitaOnRails <boss@akitaonrails.com>
 
 pkgname=ai-jail
-pkgver=3.10.3
+pkgver=3.10.4
 pkgrel=1
 pkgdesc="Sandbox wrapper for AI coding agents"
 arch=('x86_64' 'aarch64')
@@ -19,7 +19,7 @@ optdepends=(
 options=('!debug' '!lto')
 conflicts=('ai-jail-bin')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('136163a98df042f22bb63fb2d8e0b995ac1cc21f134f1007569c6b7d1f074690')
+sha256sums=('8713e4860025a79135b7c5749599f194bf5b471da73c6f1352f3b35d3b3586f0')
 
 prepare() {
     cd "$pkgname-$pkgver"

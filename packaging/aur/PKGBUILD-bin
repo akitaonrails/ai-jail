@@ -2,7 +2,7 @@
 
 pkgname=ai-jail-bin
 _pkgname=ai-jail
-pkgver=3.10.3
+pkgver=3.10.4
 pkgrel=1
 pkgdesc="Sandbox wrapper for AI coding agents (prebuilt binary)"
 arch=('x86_64')
@@ -26,9 +26,9 @@ source=(
 source_x86_64=("$_pkgname-$pkgver-x86_64.tar.gz::$url/releases/download/v$pkgver/$_pkgname-linux-x86_64.tar.gz")
 sha256sums=(
     '3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986'
-    '3871a50a4b638b0ee281992d01d56bfd7e3aff80e6290817d76d46036bcf1031'
+    '1800d2497f105939215b5b02d592568053250181452e58fd5ffdd6765a7cd3de'
 )
-sha256sums_x86_64=('5c5a1be6ce1b255b3050a1f2c61d889a2c16f69a4f50b964ac6a8c86f8b01a04')
+sha256sums_x86_64=('3683e9777d374f63557448913a9c7d2d8557972d9f510121723c3c311902ab9f')
 
 package() {
     install -Dm0755 -t "$pkgdir/usr/bin/"                     "ai-jail"
