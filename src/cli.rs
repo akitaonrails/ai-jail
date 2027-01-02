@@ -170,7 +170,7 @@ OPTIONS:
     --no-mise / --mise             Disable/enable mise integration
     --no-toolchains / --toolchains Disable/enable dev-toolchain cache
                                    persistence (rust/cargo, go, node, …;
-                                   default: on; Linux)
+                                   default: on)
     --ssh / --no-ssh               OPEN: share ~/.ssh + ambient SSH agent (default: off)
                                      Use `configure` for selected-key SSH
     --pictures / --no-pictures     Share ~/Pictures read-only (default: off)
@@ -3709,7 +3709,7 @@ mod interface_profile_tests {
     macos_chromium macos_trustd macos_pasteboard allow_pty
     allow_loopback_listen terminal_appearance
     allow_loopback_connect x11 host_shm terminal_passthrough
-    no_worktree no_mise no_toolchains no_save_config no_hide_config
+    no_worktree no_mise no_save_config no_hide_config
     pictures browser_profile private_home no_landlock no_status_bar
     status_bar_style resize_redraw_key no_seccomp no_rlimits
     systemd_user allow_tcp_ports allow_hosts
@@ -3741,8 +3741,8 @@ mod interface_profile_tests {
     --no-terminal-passthrough --agent-state --no-agent-state
     --publish-port --inherit-env --no-inherit-env --update-check
     --no-update-check --audit-log --no-audit-log --audit-verify
-    --env-from-file --secret --mise --no-mise --toolchains
-    --no-toolchains --save-config --no-save-config --hide-config
+    --env-from-file --secret --mise --no-mise
+    --save-config --no-save-config --hide-config
     --no-hide-config --status-bar --no-status-bar --bootstrap
     --verbose
 ";

@@ -634,11 +634,10 @@ fn run_audit_show() -> Result<i32, String> {
 /// `--no-network` (which keeps the sandbox fully offline) — and not a browser
 /// launch (browsers need real DNS and many domains).
 fn default_registry_egress_applies(config: &config::Config) -> bool {
-    // Linux only (issue #148): the toolchain default behavior — cache maps and
-    // this registry egress — is a Linux feature. macOS keeps its pre-v2.5.0
-    // posture (fully offline by default) rather than an unvalidated seatbelt
-    // egress path.
-    cfg!(target_os = "linux")
+    // Linux only (issue #148). macOS stays offline, also with an explicit
+    // `no_toolchains = false`: a config from before macOS had caches can hold
+    // it, and it was never a choice about the network.
+    sandbox::REGISTRY_EGRESS
         && config.toolchains_enabled()
         && !config.lockdown_enabled()
         && config.network.is_none()
@@ -706,13 +705,32 @@ fn toolchain_dest_already_mapped(config: &config::Config, spec: &str) -> bool {
         .any(|entry| dest(entry) == target)
 }
 
-#[derive(Clone, Debug)]
+/// Whether a writable map or the project already holds `path`. On macOS a
+/// read-only map inside either one wins, so adding it would take the user's
+/// write access away.
+fn already_writable(
+    config: &config::Config,
+    project: &std::path::Path,
+    path: &str,
+) -> bool {
+    let resolve = sandbox::canonicalize_existing_prefix;
+    let path = resolve(std::path::Path::new(path));
+    path.starts_with(resolve(project))
+        || config
+            .rw_maps
+            .iter()
+            .any(|map| path.starts_with(resolve(&config::map_source(map))))
+}
+
+#[derive(Debug)]
 pub(crate) struct FinalizedLaunch {
     pub(crate) config: config::Config,
     secrets: Vec<secret::SecretBinding>,
     github_warning: Option<&'static str>,
     restricted_ssh: Option<ssh_restricted::Plan>,
     pub(crate) reviewed_forge: ReviewedForge,
+    /// Removed with this value: when the launch ends, fails or is cancelled.
+    _session_caches: sandbox::cache_redirect::SessionCaches,
 }
 
 #[derive(Clone, Debug)]
@@ -862,10 +880,12 @@ pub(crate) fn finalize_launch_config_with_ssh(
              {name} will likely fail to start. Launch with --mise."
         ));
     }
-    if config.toolchains_enabled() && !config.lockdown_enabled() {
+    if sandbox::toolchains_apply(&config) {
         let maps = sandbox::toolchain_maps();
         for spec in maps.ro {
-            if !toolchain_dest_already_mapped(&config, &spec) {
+            let writable = cfg!(target_os = "macos")
+                && already_writable(&config, project, &spec);
+            if !writable && !toolchain_dest_already_mapped(&config, &spec) {
                 config.ro_maps.push(spec.into());
             }
         }
@@ -935,12 +955,22 @@ pub(crate) fn finalize_launch_config_with_ssh(
         None
     };
     let secrets = prepare_secrets(&mut config)?;
+    // Last, because it creates directories, and the steps above can fail or
+    // wait for the user. A signal that ended the process from here on would
+    // leave them behind. A cache location set in an env file is kept.
+    if !dry_run {
+        signals::defer_termination();
+    }
+    let (dependency_caches, session_caches) =
+        sandbox::cache_redirect::plan(&config, project, dry_run);
+    config.dependency_caches = dependency_caches;
     Ok(FinalizedLaunch {
         config,
         secrets,
         github_warning: github.warning,
         restricted_ssh,
         reviewed_forge: ReviewedForge::Unreviewed,
+        _session_caches: session_caches,
     })
 }
 
@@ -1928,6 +1958,13 @@ fn run(
                     store: &store,
                 },
             )?;
+            // Writes below can fail: the terminal may be closed by now.
+            use std::io::Write as _;
+            let outcome = if signals::cancellation_signal().is_some() {
+                onboarding::Outcome::Cancel
+            } else {
+                outcome
+            };
             let (mut profile, save, launch) = match outcome {
                 onboarding::Outcome::SaveAndLaunch(profile) => {
                     (profile, true, true)
@@ -1940,7 +1977,11 @@ fn run(
                     (profile, true, false)
                 }
                 onboarding::Outcome::Cancel => {
-                    eprintln!("{}", onboarding::messages::CANCEL);
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "{}",
+                        onboarding::messages::CANCEL
+                    );
                     return Ok(130);
                 }
             };
@@ -1953,7 +1994,8 @@ fn run(
                     &profile.directory_grants,
                     profile.restricted_ssh.clone(),
                 )?;
-                eprintln!(
+                let _ = writeln!(
+                    std::io::stderr(),
                     "[OK] Configuration saved\n  Review later: {}",
                     onboarding::safe_path(&store.project)?
                 );
@@ -3083,11 +3125,33 @@ mod tests {
     }
 
     #[test]
+    fn writable_maps_and_the_project_cover_what_is_inside() {
+        let config = Config {
+            rw_maps: vec!["/nonexistent/u/.cargo".into()],
+            ..Config::default()
+        };
+        let project = std::path::Path::new("/nonexistent/project");
+        let writable = |path| crate::already_writable(&config, project, path);
+        assert!(writable("/nonexistent/u/.cargo/bin"));
+        assert!(writable("/nonexistent/project/.rustup"));
+        assert!(!writable("/nonexistent/u/.rustup"));
+    }
+
+    #[test]
     fn default_registry_egress_only_when_posture_unset() {
         // Default: toolchains on, network unset, no browser -> applies on
         // Linux (the feature is Linux-only; macOS stays offline, issue #148).
         assert_eq!(
             default_registry_egress_applies(&Config::default()),
+            cfg!(target_os = "linux")
+        );
+        // On macOS an explicit choice of toolchains, which profiles from
+        // before it had caches can hold, is not a choice about the network.
+        assert_eq!(
+            default_registry_egress_applies(&Config {
+                no_toolchains: Some(false),
+                ..Config::default()
+            }),
             cfg!(target_os = "linux")
         );
         // --no-network keeps the sandbox fully offline.

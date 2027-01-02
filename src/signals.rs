@@ -270,12 +270,33 @@ extern "C" fn forward_signal(sig: nix::libc::c_int) {
     }
 }
 
+/// Before the launch has its own handlers: record SIGINT, SIGTERM and SIGHUP
+/// for [`cancellation_signal`] instead of ending the process. They interrupt a
+/// prompt that waits for input. Only macOS has something to remove by then.
+pub fn defer_termination() {
+    if cfg!(target_os = "macos") {
+        on_termination(SigHandler::Handler(forward_signal), SaFlags::empty());
+    }
+}
+
+/// Undo [`defer_termination`] when the launch could not be prepared.
+pub fn resume_termination() {
+    if cfg!(target_os = "macos") {
+        on_termination(SigHandler::SigDfl, SaFlags::empty());
+    }
+}
+
+fn on_termination(handler: SigHandler, flags: SaFlags) {
+    let action = SigAction::new(handler, flags, SigSet::empty());
+    for sig in [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP] {
+        unsafe {
+            let _ = signal::sigaction(sig, &action);
+        }
+    }
+}
+
 pub fn install_handlers() {
-    let action = SigAction::new(
-        SigHandler::Handler(forward_signal),
-        SaFlags::SA_RESTART,
-        SigSet::empty(),
-    );
+    on_termination(SigHandler::Handler(forward_signal), SaFlags::SA_RESTART);
 
     // SIGWINCH must NOT use SA_RESTART so that poll() returns
     // EINTR immediately, allowing the IO loop to process the
@@ -286,11 +307,6 @@ pub fn install_handlers() {
         SigSet::empty(),
     );
 
-    for sig in [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP] {
-        unsafe {
-            let _ = signal::sigaction(sig, &action);
-        }
-    }
     unsafe {
         let _ = signal::sigaction(Signal::SIGWINCH, &winch_action);
     }

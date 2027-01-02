@@ -26,6 +26,8 @@ developers`, and `Mostly open` and previews the resulting checklist without
   value must never render or persist. The preset never enables unrestricted
   network, arbitrary environment variables, extra directories, SSH, or
   loopback. Completed profiles retain their saved choices when reopened.
+- The dependency choice names download hosts only where it opens them. On macOS
+  it is `Dependency tools and caches`, and downloads need a network choice.
 - `Fully closed` clears all optional and granular grants. `Mostly open` opens
   unrestricted network, the full GitHub token, ambient SSH, and loopback, and
   clears granular grants. It requires the shared dialog with Cancel focused and
@@ -225,8 +227,10 @@ device access.
   unchanged. A changed or first-run draft opens the unsaved-changes dialog;
   keeping the draft is the default, discard is explicit, and `Save changes`
   persists without launching a jail.
-- Cancellation writes no onboarding grants and starts no harness. Terminal
-  state is restored on success, cancellation, validation failure, and panic.
+- Cancellation writes no onboarding grants and starts no harness. Without a
+  launch, the session caches prepared for the review on macOS are removed.
+  Terminal state is restored on success, cancellation, validation failure, and
+  panic.
 
 ## Advanced CLI/config-only controls
 
@@ -264,6 +268,8 @@ must still appear in the final `Complete effective access` review.
 `TERM=dumb` keeps the sequential text interface. Noninteractive execution
 continues to fail closed or use restricted one-run defaults as documented. The
 fallback is a compatibility path, not a partial TUI mixed with raw prompts.
+On macOS, Ctrl-C, SIGTERM and SIGHUP at its last prompts cancel like `q`, so
+that the session caches are removed.
 
 The fallback reviews its sequential core choices but does not have an
 Additional-capabilities picker. Users needing terminal appearance in a

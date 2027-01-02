@@ -17,6 +17,7 @@ src/
   onboarding/     -- persistent Ratatui onboarding screens and editors
   sandbox/
     mod.rs        -- shared sandbox logic, mount lists, launch wrapper
+    cache_redirect.rs -- dependency caches by environment variable (macOS)
     bwrap.rs      -- bwrap command builder + mount discovery (Linux)
     landlock.rs   -- Landlock LSM path + network rules (Linux)
     seccomp.rs    -- seccomp-bpf syscall filter (Linux)

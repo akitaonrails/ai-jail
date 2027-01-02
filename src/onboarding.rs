@@ -3,7 +3,7 @@
 use crate::config::Config;
 use crate::output::escape_control_bytes;
 use nix::sys::termios::{self, SetArg, Termios};
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
@@ -508,7 +508,7 @@ impl Selection {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct ProposedProfile {
     pub(crate) grants: Config,
     pub(crate) approved_env_names: Vec<String>,
@@ -550,7 +550,7 @@ pub(crate) struct PreparedDisplay {
     pub(crate) has_open_authority: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct PreparedProfile {
     pub(crate) profile: ProposedProfile,
     #[cfg(test)]
@@ -920,6 +920,21 @@ fn state_grant(harness: &str, saved: Option<bool>) -> GrantSpec {
 }
 
 fn dependency_grant(harness: &str, saved: Option<bool>) -> GrantSpec {
+    if !crate::sandbox::REGISTRY_EGRESS {
+        return GrantSpec {
+            resource: "Jail-owned dependency caches".into(),
+            access: "Read toolchain binaries and write isolated caches".into(),
+            process: process_label(harness),
+            duration: format!("{}; downloaded dependencies persist across runs, programs and build results do not", duration(saved)),
+            scope: "Jail-owned caches; no network destination".into(),
+            limits: "Downloaded packages execute inside the jail; downloading them needs a separate network choice".into(),
+            default: "Enabled by the first-run For developers preset; Fully closed disables it".into(),
+            consequence: "Build tools can keep dependencies between runs without accessing the host's real caches".into(),
+            remote: None,
+            authority: None,
+            risk: Risk::Allowed,
+        };
+    }
     GrantSpec {
         resource: format!(
             "Jail-owned dependency caches and filtered connections to {}",
@@ -1737,8 +1752,11 @@ fn run_sequential(
             &state_grant(harness, None),
         )?;
     }
-    let Some(review) =
-        review_choice("Review dependency tools and download hosts? [y/N/q] ")?
+    let Some(review) = review_choice(if crate::sandbox::REGISTRY_EGRESS {
+        "Review dependency tools and download hosts? [y/N/q] "
+    } else {
+        "Review dependency tools and caches? [y/N/q] "
+    })?
     else {
         return Ok(Outcome::Cancel);
     };
@@ -1834,19 +1852,20 @@ fn run_sequential(
         },
     )?;
     crate::checked_limits(&finalized.config, effective.store)?;
-    eprintln!(
-        "{}",
-        render_effective_access_with_profile(
-            &finalized.config,
-            project,
-            harness,
-            None,
-            &selection.env_names,
-            effective.cli.profile.as_deref(),
-        )?
-    );
+    let review = render_effective_access_with_profile(
+        &finalized.config,
+        project,
+        harness,
+        None,
+        &selection.env_names,
+        effective.cli.profile.as_deref(),
+    )?;
+    if writeln!(io::stderr(), "{review}").is_err() {
+        // The terminal was closed.
+        return Ok(Outcome::Cancel);
+    }
     if effective_has_open_authority(&finalized.config, project)?
-        && !open_confirmation(&prompt(
+        && !open_confirmation(&prepared_prompt(
             "Complete effective access contains OPEN authority. Type OPEN to continue: ",
         )?)
     {
@@ -1854,7 +1873,7 @@ fn run_sequential(
     }
     proposed.finalized = Some(finalized);
     if configure_only {
-        return if prompt("Save this project profile? [y/N] ")?
+        return if prepared_prompt("Save this project profile? [y/N] ")?
             .eq_ignore_ascii_case("y")
         {
             Ok(Outcome::SaveOnly(proposed))
@@ -1862,7 +1881,8 @@ fn run_sequential(
             Ok(Outcome::Cancel)
         };
     }
-    match prompt("Save and launch [s], launch once [o], cancel [q]: ")?.as_str()
+    match prepared_prompt("Save and launch [s], launch once [o], cancel [q]: ")?
+        .as_str()
     {
         "s" => Ok(Outcome::SaveAndLaunch(proposed)),
         "o" => Ok(Outcome::LaunchOnce(proposed)),
@@ -2049,16 +2069,102 @@ fn open_confirmation(value: &str) -> bool {
 }
 
 fn prompt(label: &str) -> Result<String, String> {
-    eprint!("{label}");
-    io::stderr().flush().map_err(|e| e.to_string())?;
-    let mut line = String::new();
-    let read = io::stdin()
-        .read_line(&mut line)
-        .map_err(|e| e.to_string())?;
-    if read == 0 {
+    prompt_with_reader(label, || {
+        read_answer(&mut io::stdin().lock(), prompt_cancelled)
+    })
+}
+
+fn prepared_prompt(label: &str) -> Result<String, String> {
+    if !cfg!(target_os = "macos") {
+        return prompt(label);
+    }
+    prompt_with_reader(label, || {
+        let (answer, input) = std::sync::mpsc::channel();
+        // A deferred signal may arrive just before the terminal read blocks,
+        // or be delivered to another thread. The launch owner must be able to
+        // clean up even if the terminal read cannot return. On cancellation the
+        // process exits, so the blocked reader can be left to that exit.
+        std::thread::Builder::new().spawn(move || {
+            let result = read_answer(&mut io::stdin().lock(), prompt_cancelled);
+            let _ = answer.send(result);
+        })?;
+        wait_for_answer(&input, prompt_cancelled)
+    })
+}
+
+fn prompt_cancelled() -> bool {
+    crate::signals::cancellation_signal().is_some()
+}
+
+fn prompt_with_reader(
+    label: &str,
+    read: impl FnOnce() -> io::Result<Option<String>>,
+) -> Result<String, String> {
+    let mut stderr = io::stderr();
+    if write!(stderr, "{label}")
+        .and_then(|()| stderr.flush())
+        .is_err()
+    {
+        // The terminal was closed, so nobody can answer.
         return Ok("q".into());
     }
+    let line = read();
+    if prompt_cancelled() {
+        // After the `^C`. Closing the terminal is another way to get here.
+        let _ = writeln!(stderr);
+        return Ok("q".into());
+    }
+    let line = line
+        .map_err(|e| e.to_string())?
+        .unwrap_or_else(|| "q".into());
     Ok(line.trim_end_matches(['\r', '\n']).to_string())
+}
+
+fn wait_for_answer(
+    input: &std::sync::mpsc::Receiver<io::Result<Option<String>>>,
+    cancelled: impl Fn() -> bool,
+) -> io::Result<Option<String>> {
+    while !cancelled() {
+        match input.recv_timeout(std::time::Duration::from_millis(100)) {
+            Ok(answer) => return answer,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(io::Error::other("The terminal reader stopped"));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The next line, or `None` at the end of the input and when a signal cancels.
+/// `read_line` would go on waiting after the signal.
+fn read_answer(
+    input: &mut impl BufRead,
+    cancelled: impl Fn() -> bool,
+) -> io::Result<Option<String>> {
+    let mut line = Vec::new();
+    while !line.ends_with(b"\n") {
+        if cancelled() {
+            return Ok(None);
+        }
+        let read = match input.fill_buf() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            read => read?,
+        };
+        if read.is_empty() {
+            break;
+        }
+        let end = read.iter().position(|byte| *byte == b'\n');
+        let end = end.map_or(read.len(), |at| at + 1);
+        line.extend_from_slice(&read[..end]);
+        input.consume(end);
+    }
+    if line.is_empty() {
+        return Ok(None);
+    }
+    String::from_utf8(line)
+        .map(Some)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
 fn review_choice(label: &str) -> Result<Option<bool>, String> {
@@ -2595,9 +2701,13 @@ pub(crate) fn summary_text(
         writeln!(output, "  Network   All destinations are blocked")
             .expect("writing to String");
     } else if !selection.unrestricted_network {
-        writeln!(output,
-            "  Network   Every destination except the named API/dependency hosts"
-        ).expect("writing to String");
+        let hosts = if crate::sandbox::REGISTRY_EGRESS {
+            "the named API/dependency hosts"
+        } else {
+            "the hosts named below"
+        };
+        writeln!(output, "  Network   Every destination except {hosts}")
+            .expect("writing to String");
     }
     write!(
         output,
@@ -3028,6 +3138,31 @@ pub(crate) fn render_effective_access_with_forge(
             lines.push(format!("- {category}: {label} {}; mapped tree access; exact encoded source/destination; readable data can leave through allowed network access", safe_path(&displayed_path)?));
         }
     }
+    let store_names = config.dependency_caches.store_names();
+    let session_names = config.dependency_caches.session_names();
+    let kept = config.dependency_caches.writable_paths();
+    if !kept.is_empty() {
+        let list = |paths: Vec<PathBuf>| -> Result<String, String> {
+            let paths: Result<Vec<_>, _> =
+                paths.iter().map(|path| safe_path(path)).collect();
+            Ok(paths?.join(", "))
+        };
+        let writable = list(kept)?;
+        let blocked = list(config.dependency_caches.blocked_paths())?;
+        let except = if blocked.is_empty() {
+            String::new()
+        } else {
+            format!(", except {blocked}")
+        };
+        lines.push(format!("- [WARN] ALLOWED: jail-owned dependency caches {writable}; read and write{except}; downloads are kept for later jails; readable data can leave through allowed network access"));
+    }
+    if !store_names.is_empty() {
+        lines.push(format!("- [WARN] ALLOWED: generated variables {}; they point only to the jail-owned dependency cache, where package managers keep downloads instead of in the host cache", store_names.join(", ")));
+    }
+    if !session_names.is_empty() {
+        lines.push(format!("- [WARN] ALLOWED: generated variables {}; they point only to this launch's temporary directory, and ai-jail removes what is not kept above when the launch ends", session_names.join(", ")));
+    }
+    let cache_names = [store_names, session_names].concat();
     if !config.allow_hosts.is_empty() {
         lines.push(format!("- [WARN] ALLOWED: public hosts {}; filtered TCP connections; named hosts and subdomains with private/loopback resolution blocked; services can receive readable jail data", config.allow_hosts.iter().map(|v| escape_control_bytes(v)).collect::<Vec<_>>().join(", ")));
     }
@@ -3088,7 +3223,7 @@ pub(crate) fn render_effective_access_with_forge(
             lines.push(format!("- cpus={}", escape_control_bytes(cpus)));
         }
     }
-    if config.env_pass.is_empty() {
+    if config.env_pass.is_empty() && cache_names.is_empty() {
         lines.push(
             "Environment names: none beyond the built-in safe allowlist".into(),
         );
@@ -3100,7 +3235,10 @@ pub(crate) fn render_effective_access_with_forge(
         }
         names.sort();
         names.dedup();
-        lines.push(format!("Environment names: {}", names.join(", ")));
+        let mut all = names.clone();
+        all.extend(cache_names.iter().map(|name| name.to_string()));
+        all.sort();
+        lines.push(format!("Environment names: {}", all.join(", ")));
         for name in names {
             let restricted_ssh_runtime = matches!(
                 name.as_str(),
@@ -3365,6 +3503,70 @@ mod tests {
     }
 
     #[test]
+    fn the_review_names_the_caches_in_the_plan_and_no_others() {
+        let project = std::env::temp_dir();
+        let store = Path::new("/nonexistent/data/ai-jail/cache");
+        let mut config = Config {
+            env_pass: ["CARGO_HOME", "GOCACHE", "YARN_GLOBAL_FOLDER"]
+                .map(|var| format!("{var}=/elsewhere"))
+                .to_vec(),
+            ..Config::default()
+        };
+        let places = crate::sandbox::cache_redirect::Places {
+            home: project.clone(),
+            store: store.into(),
+            session: Some("/nonexistent/tmp".into()),
+        };
+        config.dependency_caches = crate::sandbox::cache_redirect::plan_in(
+            &config,
+            &project,
+            &places,
+            true,
+            |_| None,
+        )
+        .0;
+        config.env_pass.clear();
+        let review = review_of(&config, None);
+        let has = |line: &str| {
+            assert!(review.lines().any(|l| l == line), "{line}\n{review}")
+        };
+        has("- [WARN] ALLOWED: jail-owned dependency caches \
+             /nonexistent/data/ai-jail/cache/go/pkg/mod, \
+             /nonexistent/data/ai-jail/cache/go/pkg/sumdb, \
+             /nonexistent/data/ai-jail/cache/npm/_cacache; read and write, except \
+             /nonexistent/data/ai-jail/cache/go/pkg/mod/golang.org/toolchain@*, \
+             /nonexistent/data/ai-jail/cache/go/pkg/mod/cache/download/golang.org/toolchain; \
+             downloads are kept for later jails; readable data can leave \
+             through allowed network access");
+        has(
+            "- [WARN] ALLOWED: generated variables GOPATH; they point only to \
+             the jail-owned dependency cache, where package managers keep \
+             downloads instead of in the host cache",
+        );
+        has("- [WARN] ALLOWED: generated variables npm_config_cache, \
+             UV_CACHE_DIR, DENO_DIR; they point only to this launch's \
+             temporary directory, and ai-jail removes what is not kept above \
+             when the launch ends");
+        has(
+            "Environment names: DENO_DIR, GOPATH, UV_CACHE_DIR, npm_config_cache",
+        );
+        assert!(!effective_has_open_authority(&config, &project).unwrap());
+
+        // The same location from the user is not a cache of this launch.
+        let named = Config {
+            env_pass: vec![format!("GOPATH={}/go", store.display())],
+            ..Config::default()
+        };
+        let review = review_of(&named, None);
+        assert!(!review.contains("dependency caches"), "{review}");
+        assert!(
+            env_line(&review, "GOPATH")
+                .contains("[ERROR] OPEN: host environment")
+        );
+        assert!(effective_has_open_authority(&named, &project).unwrap());
+    }
+
+    #[test]
     fn forge_applied_scoped_is_allowed() {
         let project = std::env::temp_dir();
         let mut config = Config::default();
@@ -3416,7 +3618,10 @@ mod tests {
         let store = review_store(&base, &project);
         let global = Config::default();
         let constraints = Config::default();
-        let cli = crate::cli::CliArgs::default();
+        let cli = crate::cli::CliArgs {
+            dry_run: true,
+            ..Default::default()
+        };
         let requests = crate::integration::RequestSet::default();
         let context = EffectiveContext {
             global: &global,
@@ -3462,6 +3667,83 @@ mod tests {
         std::fs::remove_dir_all(base).unwrap();
     }
 
+    /// Input that arrives in these pieces. `None` is a read that a signal
+    /// interrupts.
+    struct Typed(Vec<Option<&'static str>>);
+
+    impl Read for Typed {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            unreachable!("only the buffer is used")
+        }
+    }
+
+    impl BufRead for Typed {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            match self.0.first() {
+                Some(None) => {
+                    self.0.remove(0);
+                    Err(io::ErrorKind::Interrupted.into())
+                }
+                Some(Some(text)) => Ok(text.as_bytes()),
+                None => Ok(&[]),
+            }
+        }
+
+        fn consume(&mut self, read: usize) {
+            let text = self.0[0].unwrap();
+            if read == text.len() {
+                self.0.remove(0);
+            } else {
+                self.0[0] = Some(&text[read..]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_prepared_prompt_cancels_while_the_terminal_reader_is_blocked() {
+        let (_waiting_reader, input) = std::sync::mpsc::channel();
+        let checks = std::cell::Cell::new(0);
+        let cancelled = || {
+            checks.set(checks.get() + 1);
+            checks.get() == 2
+        };
+        assert_eq!(wait_for_answer(&input, cancelled).unwrap(), None);
+    }
+
+    #[test]
+    fn a_prompt_reads_one_line_and_stops_at_the_end_of_input() {
+        let answers = |pieces: &[Option<&'static str>]| {
+            let mut input = Typed(pieces.to_vec());
+            let mut next = || read_answer(&mut input, || false).unwrap();
+            std::iter::from_fn(&mut next).collect::<Vec<_>>()
+        };
+        assert_eq!(answers(&[]), [""; 0]);
+        assert_eq!(
+            answers(&[Some("y\n\nno"), Some("pe\n")]),
+            ["y\n", "\n", "nope\n"]
+        );
+        // Without Enter, and with a signal that does not cancel.
+        assert_eq!(answers(&[Some("y"), None, Some("es")]), ["yes"]);
+    }
+
+    #[test]
+    fn a_signal_cancels_a_prompt_also_within_a_line() {
+        for typed in [&[None, Some("y\n")][..], &[Some("y"), None, Some("\n")]]
+        {
+            let signal = typed.iter().position(Option::is_none).unwrap();
+            let left = typed.len() - signal - 1;
+            let mut input = Typed(typed.to_vec());
+            // Set from the moment the read is interrupted.
+            let reads = std::cell::Cell::new(0);
+            let cancelled = || {
+                reads.set(reads.get() + 1);
+                reads.get() > signal + 1
+            };
+            assert_eq!(read_answer(&mut input, cancelled).unwrap(), None);
+            assert_eq!(input.0.len(), left, "{typed:?}");
+        }
+    }
+
     #[test]
     fn review_preparation_recomputes_from_current_selection() {
         let project = std::env::temp_dir()
@@ -3470,7 +3752,10 @@ mod tests {
         std::fs::create_dir_all(&project).unwrap();
         let global = Config::default();
         let constraints = Config::default();
-        let cli = crate::cli::CliArgs::default();
+        let cli = crate::cli::CliArgs {
+            dry_run: true,
+            ..Default::default()
+        };
         let requests = crate::integration::RequestSet::default();
         let store =
             crate::config_store::StorePaths::discover(&project).unwrap();
