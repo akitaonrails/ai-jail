@@ -956,7 +956,11 @@ pub(crate) fn finalize_launch_config_with_ssh(
     };
     let secrets = prepare_secrets(&mut config)?;
     // Last, because it creates directories, and the steps above can fail or
-    // wait for the user. A cache location set in an env file is kept.
+    // wait for the user. A signal that ended the process from here on would
+    // leave them behind. A cache location set in an env file is kept.
+    if !dry_run {
+        signals::defer_termination();
+    }
     let (dependency_caches, session_caches) =
         sandbox::cache_redirect::plan(&config, project, dry_run);
     config.dependency_caches = dependency_caches;
@@ -1954,6 +1958,8 @@ fn run(
                     store: &store,
                 },
             )?;
+            // Writes below can fail: the terminal may be closed by now.
+            use std::io::Write as _;
             let (mut profile, save, launch) = match outcome {
                 onboarding::Outcome::SaveAndLaunch(profile) => {
                     (profile, true, true)
@@ -1966,7 +1972,11 @@ fn run(
                     (profile, true, false)
                 }
                 onboarding::Outcome::Cancel => {
-                    eprintln!("{}", onboarding::messages::CANCEL);
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "{}",
+                        onboarding::messages::CANCEL
+                    );
                     return Ok(130);
                 }
             };
@@ -1979,7 +1989,8 @@ fn run(
                     &profile.directory_grants,
                     profile.restricted_ssh.clone(),
                 )?;
-                eprintln!(
+                let _ = writeln!(
+                    std::io::stderr(),
                     "[OK] Configuration saved\n  Review later: {}",
                     onboarding::safe_path(&store.project)?
                 );

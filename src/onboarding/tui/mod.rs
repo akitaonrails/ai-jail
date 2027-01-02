@@ -19,6 +19,7 @@ use crossterm::terminal::{
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use std::io::{self, Stderr, Write};
+use std::mem::ManuallyDrop;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -96,7 +97,12 @@ where
                         Outcome::SaveAndLaunch(draft.profile)
                     });
                 }
-                Err(error) => app.feedback = app::human_error(error),
+                Err(error) => {
+                    crate::signals::resume_termination();
+                    // One that came while preparing counts as well.
+                    crate::signals::abort_if_cancelled()?;
+                    app.feedback = app::human_error(error);
+                }
             },
             Transition::Exit(AppExit::Cancel) => return Ok(Outcome::Cancel),
         }
@@ -104,7 +110,9 @@ where
 }
 
 struct TerminalSession {
-    terminal: Terminal<CrosstermBackend<Stderr>>,
+    /// Not dropped: that shows the cursor once more, and panics when the
+    /// terminal was closed.
+    terminal: ManuallyDrop<Terminal<CrosstermBackend<Stderr>>>,
     _panic_hook: PanicHookGuard,
 }
 
@@ -120,7 +128,7 @@ impl TerminalSession {
         let backend = CrosstermBackend::new(stderr);
         match Terminal::new(backend) {
             Ok(terminal) => Ok(Self {
-                terminal,
+                terminal: ManuallyDrop::new(terminal),
                 _panic_hook: panic_hook,
             }),
             Err(error) => {

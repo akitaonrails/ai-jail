@@ -268,6 +268,8 @@ must still appear in the final `Complete effective access` review.
 `TERM=dumb` keeps the sequential text interface. Noninteractive execution
 continues to fail closed or use restricted one-run defaults as documented. The
 fallback is a compatibility path, not a partial TUI mixed with raw prompts.
+On macOS, Ctrl-C, SIGTERM and SIGHUP at its last prompts cancel like `q`, so
+that the session caches are removed.
 
 The fallback reviews its sequential core choices but does not have an
 Additional-capabilities picker. Users needing terminal appearance in a

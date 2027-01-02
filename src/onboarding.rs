@@ -3,7 +3,7 @@
 use crate::config::Config;
 use crate::output::escape_control_bytes;
 use nix::sys::termios::{self, SetArg, Termios};
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
@@ -1852,17 +1852,18 @@ fn run_sequential(
         },
     )?;
     crate::checked_limits(&finalized.config, effective.store)?;
-    eprintln!(
-        "{}",
-        render_effective_access_with_profile(
-            &finalized.config,
-            project,
-            harness,
-            None,
-            &selection.env_names,
-            effective.cli.profile.as_deref(),
-        )?
-    );
+    let review = render_effective_access_with_profile(
+        &finalized.config,
+        project,
+        harness,
+        None,
+        &selection.env_names,
+        effective.cli.profile.as_deref(),
+    )?;
+    if writeln!(io::stderr(), "{review}").is_err() {
+        // The terminal was closed.
+        return Ok(Outcome::Cancel);
+    }
     if effective_has_open_authority(&finalized.config, project)?
         && !open_confirmation(&prompt(
             "Complete effective access contains OPEN authority. Type OPEN to continue: ",
@@ -2067,16 +2068,50 @@ fn open_confirmation(value: &str) -> bool {
 }
 
 fn prompt(label: &str) -> Result<String, String> {
-    eprint!("{label}");
-    io::stderr().flush().map_err(|e| e.to_string())?;
-    let mut line = String::new();
-    let read = io::stdin()
-        .read_line(&mut line)
-        .map_err(|e| e.to_string())?;
-    if read == 0 {
+    if write!(io::stderr(), "{label}").is_err() {
+        // The terminal was closed, so nobody can answer.
         return Ok("q".into());
     }
+    let cancelled = || crate::signals::cancellation_signal().is_some();
+    let line = read_answer(&mut io::stdin().lock(), cancelled)
+        .map_err(|e| e.to_string())?;
+    if cancelled() {
+        // After the `^C`. Closing the terminal is another way to get here.
+        let _ = writeln!(io::stderr());
+    }
+    let line = line.unwrap_or_else(|| "q".into());
     Ok(line.trim_end_matches(['\r', '\n']).to_string())
+}
+
+/// The next line, or `None` at the end of the input and when a signal cancels.
+/// `read_line` would go on waiting after the signal.
+fn read_answer(
+    input: &mut impl BufRead,
+    cancelled: impl Fn() -> bool,
+) -> io::Result<Option<String>> {
+    let mut line = Vec::new();
+    while !line.ends_with(b"\n") {
+        if cancelled() {
+            return Ok(None);
+        }
+        let read = match input.fill_buf() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            read => read?,
+        };
+        if read.is_empty() {
+            break;
+        }
+        let end = read.iter().position(|byte| *byte == b'\n');
+        let end = end.map_or(read.len(), |at| at + 1);
+        line.extend_from_slice(&read[..end]);
+        input.consume(end);
+    }
+    if line.is_empty() {
+        return Ok(None);
+    }
+    String::from_utf8(line)
+        .map(Some)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
 fn review_choice(label: &str) -> Result<Option<bool>, String> {
@@ -3577,6 +3612,72 @@ mod tests {
         assert!(scoped.display.allowed.contains("GitHub App"));
         assert!(scoped.display.effective_access.contains("[WARN] ALLOWED"));
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    /// Input that arrives in these pieces. `None` is a read that a signal
+    /// interrupts.
+    struct Typed(Vec<Option<&'static str>>);
+
+    impl Read for Typed {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            unreachable!("only the buffer is used")
+        }
+    }
+
+    impl BufRead for Typed {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            match self.0.first() {
+                Some(None) => {
+                    self.0.remove(0);
+                    Err(io::ErrorKind::Interrupted.into())
+                }
+                Some(Some(text)) => Ok(text.as_bytes()),
+                None => Ok(&[]),
+            }
+        }
+
+        fn consume(&mut self, read: usize) {
+            let text = self.0[0].unwrap();
+            if read == text.len() {
+                self.0.remove(0);
+            } else {
+                self.0[0] = Some(&text[read..]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_prompt_reads_one_line_and_stops_at_the_end_of_input() {
+        let answers = |pieces: &[Option<&'static str>]| {
+            let mut input = Typed(pieces.to_vec());
+            let mut next = || read_answer(&mut input, || false).unwrap();
+            std::iter::from_fn(&mut next).collect::<Vec<_>>()
+        };
+        assert_eq!(answers(&[]), [""; 0]);
+        assert_eq!(
+            answers(&[Some("y\n\nno"), Some("pe\n")]),
+            ["y\n", "\n", "nope\n"]
+        );
+        // Without Enter, and with a signal that does not cancel.
+        assert_eq!(answers(&[Some("y"), None, Some("es")]), ["yes"]);
+    }
+
+    #[test]
+    fn a_signal_cancels_a_prompt_also_within_a_line() {
+        for typed in [&[None, Some("y\n")][..], &[Some("y"), None, Some("\n")]]
+        {
+            let signal = typed.iter().position(Option::is_none).unwrap();
+            let left = typed.len() - signal - 1;
+            let mut input = Typed(typed.to_vec());
+            // Set from the moment the read is interrupted.
+            let reads = std::cell::Cell::new(0);
+            let cancelled = || {
+                reads.set(reads.get() + 1);
+                reads.get() > signal + 1
+            };
+            assert_eq!(read_answer(&mut input, cancelled).unwrap(), None);
+            assert_eq!(input.0.len(), left, "{typed:?}");
+        }
     }
 
     #[test]

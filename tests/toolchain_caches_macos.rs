@@ -191,6 +191,12 @@ impl Onboarding {
         stdin.write_all(input.as_bytes()).unwrap();
     }
 
+    fn kill(&self, signal: &str) {
+        let (_, pid) = self.tmpdir.to_str().unwrap().rsplit_once('-').unwrap();
+        let sent = Command::new("/bin/kill").args([signal, pid]).status();
+        assert!(sent.unwrap().success());
+    }
+
     /// The exit code. Nothing of the launch may be left by then.
     fn finish(mut self) -> (Option<i32>, String) {
         while self.read() {}
@@ -511,7 +517,10 @@ fn onboarding_leaves_no_session_caches_behind() {
     let save = "Save this project profile? [y/N] ";
     for (args, last, answer, code) in [
         (&["claude"][..], launch, "q\n", 130),
+        (&["claude"], launch, "\x03", 130),
+        (&["claude"], launch, "\x04", 130),
         (&["configure", "claude"], save, "n\n", 130),
+        (&["configure", "claude"], save, "\x03", 130),
         (&["configure", "claude"], save, "y\n", 0),
         (&refused, launch, "o\n", 1),
         // The caches are there for as long as the harness runs.
@@ -524,6 +533,14 @@ fn onboarding_leaves_no_session_caches_behind() {
         assert_eq!(exit, Some(code), "{args:?} {answer:?}: {text}");
         let started = args.contains(&"--no-network");
         assert_eq!(text.contains("started\r\n"), started, "{text}");
+    }
+
+    for signal in ["-TERM", "-HUP"] {
+        let tree = Tree::new("onboarding");
+        let run = Onboarding::up_to(&tree, &["claude"], launch);
+        run.kill(signal);
+        let (exit, text) = run.finish();
+        assert_eq!(exit, Some(130), "{signal}: {text}");
     }
 
     // Full screen: discard, save only, and a launch that is refused.
@@ -559,6 +576,21 @@ fn onboarding_leaves_no_session_caches_behind() {
         // Unlike the first one, the others prepared the launch.
         assert_eq!(tree.store().join("npm/_cacache").is_dir(), code != 130);
     }
+
+    // A limit that macOS does not have is refused after preparing the launch.
+    // The screen stays, and a signal ends it as before.
+    let tree = Tree::new("onboarding-screen");
+    let args = &["--rlimit", "nofile=100", "claude"];
+    let mut run = Onboarding::start(&tree, "xterm", args);
+    for (text, key) in [("Configure ", "s"), ("OPEN GitHub ", "\t\r")] {
+        run.wait_for(&[text]);
+        run.answer(key);
+    }
+    run.wait_for(&["explicit limits"]);
+    assert!(tree.store().join("npm/_cacache").is_dir());
+    assert!(!run.tmpdir.exists());
+    run.kill("-TERM");
+    run.finish();
 }
 
 #[test]
