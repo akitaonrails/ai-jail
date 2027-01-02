@@ -263,6 +263,16 @@ fn apply_child_env(
         crate::config::filtered_child_env(config.env_pass(), &host_env)
     };
 
+    let caches = config.dependency_caches.env();
+    // npm reads its variable in any case, so an inherited one could win.
+    env.retain(|(name, _)| {
+        !caches.iter().any(|entry| {
+            entry
+                .split_once('=')
+                .is_some_and(|(var, _)| var.eq_ignore_ascii_case(name))
+        })
+    });
+    crate::config::apply_env_pass(&mut env, &caches, &host_env);
     if let Some(shim_dir) = codex_ps_shim
         && let Some((_, path)) = env.iter_mut().find(|(key, _)| key == "PATH")
     {
@@ -271,6 +281,12 @@ fn apply_child_env(
         if let Ok(joined_path) = std::env::join_paths(paths) {
             *path = joined_path.to_string_lossy().into_owned();
         }
+    }
+    if let Some(bin) = super::cache_redirect::host_cargo_bin(config)
+        && let Some((_, path)) = env.iter_mut().find(|(key, _)| key == "PATH")
+        && !std::env::split_paths(OsStr::new(path)).any(|dir| dir == bin)
+    {
+        path.push_str(&format!(":{}", bin.display()));
     }
     for (key, value) in env {
         cmd.env(key, value);
@@ -614,6 +630,8 @@ fn generate_launch_profile(
     push_network_section(&mut profile, config, proxy_port);
     push_codex_control_socket_section(&mut profile, config);
     push_ssh_section(&mut profile, config, ssh_agent.as_deref());
+    // Before the file sections, so that their denies win.
+    push_dependency_cache_section(&mut profile, &config.dependency_caches);
     let is_claude = config.has_harness("claude");
     push_file_read_section(
         &mut profile,
@@ -632,6 +650,10 @@ fn generate_launch_profile(
         &write_deny_paths,
         is_claude,
     );
+    push_dependency_cache_denies(&mut profile, &config.dependency_caches);
+    if !lockdown {
+        push_session_tmpdir_deny(&mut profile);
+    }
     push_docker_section(&mut profile, docker_socket.as_deref());
     // These must follow all write grants, including the optional Docker socket
     // rule emitted above, because SBPL uses last-match-wins semantics.
@@ -1487,6 +1509,59 @@ fn push_file_read_section(
     profile.push('\n');
 }
 
+/// The jail-owned dependency caches. Unlike a map, these paths are not
+/// resolved, here or to validate them: a link that a jail left in the store
+/// grants nothing and refuses nothing.
+fn push_dependency_cache_section(
+    profile: &mut String,
+    caches: &super::cache_redirect::CachePlan,
+) {
+    let writable = caches.writable_paths();
+    if writable.is_empty() {
+        return;
+    }
+    profile.push_str("; Jail-owned dependency caches\n");
+    for path in &writable {
+        let filter = cache_filter(path);
+        profile.push_str(&format!("(allow file-read* file-write* {filter})\n"));
+    }
+    push_ancestor_metadata_rules(profile, &writable);
+    profile.push('\n');
+}
+
+/// These also apply where a broader rule makes the store writable.
+fn push_dependency_cache_denies(
+    profile: &mut String,
+    caches: &super::cache_redirect::CachePlan,
+) {
+    for path in caches.blocked_paths() {
+        let filter = cache_filter(&path);
+        profile.push_str(&format!("(deny file-write* {filter})\n"));
+    }
+}
+
+/// Keep the session scratch directory where it is. ai-jail removes caches and
+/// browser state in it by path when the launch ends, so a link in its place
+/// would make it remove something else. What is inside stays writable.
+fn push_session_tmpdir_deny(profile: &mut String) {
+    if let Some(tmpdir) = macos_session_tmpdir_path() {
+        profile.push_str(&format!(
+            "(deny file-write* (literal \"{}\"))\n",
+            sbpl_path(&tmpdir)
+        ));
+    }
+}
+
+/// A path in the dependency caches, where `*` stands for any part of a name.
+fn cache_filter(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    if !path.contains('*') {
+        return format!("(subpath \"{}\")", sbpl_escape(&path));
+    }
+    let parts: Vec<_> = path.split('*').map(sbpl_regex_escape).collect();
+    sbpl_regex(&format!("^{}(/|$)", parts.join("[^/]*")))
+}
+
 fn push_file_write_section(
     profile: &mut String,
     lockdown: bool,
@@ -1830,7 +1905,12 @@ fn validated_macos_tmpdir() -> Option<PathBuf> {
 /// Allowing the whole validated root would expose every host temp
 /// file to the sandbox; the child only ever sees its own session
 /// subtree, and the child's TMPDIR is pointed at it in [`build`].
+/// A link there is ignored, because its rules would apply to the target.
 pub(super) fn macos_session_tmpdir_path() -> Option<PathBuf> {
+    session_tmpdir_name().filter(|session| !session.is_symlink())
+}
+
+fn session_tmpdir_name() -> Option<PathBuf> {
     let root = validated_macos_tmpdir()?;
     Some(root.join(format!("ai-jail-{}", std::process::id())))
 }
@@ -1886,11 +1966,12 @@ fn selected_xcode_bundle(links: &[impl AsRef<Path>]) -> Option<PathBuf> {
 }
 
 /// Prepare the real launch's session directory with mode 0700.
-fn macos_session_tmpdir() -> Option<PathBuf> {
+pub(super) fn macos_session_tmpdir() -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
 
-    let session = macos_session_tmpdir_path()?;
-    if std::fs::create_dir(&session).is_err() && !session.is_dir() {
+    let session = session_tmpdir_name()?;
+    let is_dir = || session.symlink_metadata().is_ok_and(|m| m.is_dir());
+    if std::fs::create_dir(&session).is_err() && !is_dir() {
         output::warn(&format!(
             "cannot create session temp dir {}; temp access disabled",
             session.display()
@@ -4885,6 +4966,307 @@ mod tests {
     }
 
     #[test]
+    fn dependency_cache_grants_name_only_the_downloads() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _data = EnvVarGuard::set("XDG_DATA_HOME", "/nonexistent/data");
+        let store = "/nonexistent/data/ai-jail/cache";
+        let project = PathBuf::from("/tmp/test-project");
+        let finalized = |config: &Config| {
+            crate::finalize_launch_config(config.clone(), &project, true)
+                .unwrap()
+                .config
+        };
+        let writes = |config: &Config| -> Vec<String> {
+            generate_sbpl_profile(&finalized(config), &project)
+                .lines()
+                .filter(|l| l.contains("file-write*"))
+                .filter_map(|l| {
+                    let (rule, path) = l.split_once(store)?;
+                    Some(format!("{} {path}", &rule[1..6]))
+                })
+                .collect()
+        };
+        let own = |var: &str| format!("{var}=/elsewhere");
+        let config = Config {
+            env_pass: vec![own("YARN_GLOBAL_FOLDER")],
+            ..Config::default()
+        };
+        assert_eq!(
+            writes(&config),
+            [
+                "allow /cargo/registry\"))",
+                "allow /cargo/git\"))",
+                "allow /cargo/.package-cache\"))",
+                "allow /cargo/.package-cache-mutate\"))",
+                "allow /go/pkg/mod\"))",
+                "allow /go/pkg/sumdb\"))",
+                "allow /npm/_cacache\"))",
+                "deny  /go/pkg/mod/golang\\\\.org/toolchain@[^/]*(/|$)\"))",
+                "deny  /go/pkg/mod/cache/download/golang.org/toolchain\"))",
+            ]
+        );
+
+        // A deny inside a cache comes later, so it wins. One that covers the
+        // cache leaves no grant to win against.
+        let deny = |path: &str| {
+            let config = Config {
+                deny_paths: vec![format!("{store}/{path}").into()],
+                ..config.clone()
+            };
+            generate_sbpl_profile(&finalized(&config), &project)
+        };
+        let allow = format!(
+            "(allow file-read* file-write* (subpath \"{store}/npm/_cacache\"))"
+        );
+        let profile = deny("npm/_cacache/tmp");
+        for access in ["file-read*", "file-write*"] {
+            let rule = format!(
+                "(deny {access} (subpath \"{store}/npm/_cacache/tmp\"))"
+            );
+            assert!(profile.find(&rule) > profile.find(&allow), "{access}");
+        }
+        assert!(profile.contains(&allow));
+        assert!(!deny("npm").contains(&allow));
+
+        // A map that makes the store writable does not let toolchains in.
+        let mapped = Config {
+            rw_maps: vec![store.into()],
+            ..config.clone()
+        };
+        let profile = generate_sbpl_profile(&finalized(&mapped), &project);
+        let map = format!("(allow file-write* (subpath \"{store}\"))");
+        let go = "go/pkg/mod/cache/download/golang.org/toolchain";
+        let go = format!("(deny file-write* (subpath \"{store}/{go}\"))");
+        assert!(profile.contains(&map), "{profile}");
+        assert!(profile.find(&go) > profile.find(&map));
+
+        for off in [
+            Config {
+                no_toolchains: Some(true),
+                ..config.clone()
+            },
+            Config {
+                lockdown: Some(true),
+                ..config.clone()
+            },
+            Config {
+                private_home: Some(false),
+                ..config.clone()
+            },
+            Config {
+                browser_profile: Some("hard".into()),
+                ..config
+            },
+        ] {
+            assert!(writes(&off).is_empty(), "{off:?}");
+        }
+    }
+
+    /// The child's environment, the grants and the access review must agree
+    /// on which caches a launch uses, whatever is in the store and whatever
+    /// the user passes.
+    #[test]
+    fn environment_grants_and_review_follow_one_cache_plan() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("ai-jail-one-plan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = root.join("data/ai-jail/cache");
+        let project = root.join("project");
+        let host_bin = root.join("host/bin");
+        for dir in [
+            &project,
+            &store.join("cargo"),
+            &root.join("other"),
+            &host_bin,
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let _cargo = EnvVarGuard::set("CARGO_HOME", root.join("host"));
+        let _data = EnvVarGuard::set("XDG_DATA_HOME", root.join("data"));
+        let _config = EnvVarGuard::set("XDG_CONFIG_HOME", root.join("xdg"));
+
+        // Skipped by the preflight.
+        let link = |name: &str| {
+            std::os::unix::fs::symlink(root.join("other"), store.join(name))
+                .unwrap()
+        };
+        link("npm");
+        link("cargo/registry");
+        // Set by the user: elsewhere, and at the very path of a cache.
+        let go = format!("GOPATH={}", store.join("go").display());
+        let config = Config {
+            env_pass: vec!["DENO_DIR=/elsewhere".into(), go.clone()],
+            ..Config::default()
+        };
+        let launch =
+            crate::finalize_launch_config(config, &project, false).unwrap();
+        let config = launch.config.clone();
+
+        let mut cmd = Command::new("true");
+        apply_child_env(&mut cmd, &config, None, None);
+        let env = |name: &str| -> Option<String> {
+            let (_, value) = cmd.get_envs().find(|(key, _)| *key == name)?;
+            Some(value?.to_str()?.to_string())
+        };
+        let profile = generate_sbpl_profile(&config, &project);
+        let review = crate::onboarding::render_effective_access(
+            &config,
+            &project,
+            "bash",
+            None,
+            &[],
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        let line = |start: &str| {
+            review.lines().find(|l| l.contains(start)).unwrap_or("")
+        };
+        let caches = line("jail-owned dependency caches");
+        let variables = line("jail-owned dependency cache,");
+
+        for (var, dir, used) in [
+            ("YARN_GLOBAL_FOLDER", "yarn", true),
+            ("CARGO_HOME", "cargo", false),
+            ("GOPATH", "go", false),
+        ] {
+            let dir = store.join(dir).display().to_string();
+            // Up to the closing quote or the next component.
+            let names = |text: &str| {
+                text.match_indices(&dir).any(|(at, _)| {
+                    !text[at + dir.len()..].starts_with(char::is_alphanumeric)
+                })
+            };
+            let generated = env(var) == Some(dir.clone()) && var != "GOPATH";
+            assert_eq!(generated, used, "{var} in the environment");
+            assert_eq!(names(&profile), used, "{var} in the profile");
+            assert_eq!(names(caches), used, "{var} in {caches}");
+            assert_eq!(variables.contains(var), used, "{var} in {variables}");
+        }
+        // For this launch only: in its temporary directory, never the store.
+        let session = macos_session_tmpdir_path().unwrap();
+        let variables = line("temporary directory");
+        for (var, dir, used) in [
+            ("GOCACHE", "go-build", true),
+            ("UV_CACHE_DIR", "uv", true),
+            ("DENO_DIR", "deno", false),
+            ("npm_config_cache", "npm", false),
+        ] {
+            let at = session.join("ai-jail-cache").join(dir);
+            let generated = env(var) == at.to_str().map(String::from);
+            assert_eq!(generated, used, "{var} in the environment");
+            assert_eq!(variables.contains(var), used, "{var} in {variables}");
+            let stored = store.join(dir).display().to_string();
+            assert!(!profile.contains(&stored), "{stored}");
+            assert!(!caches.contains(&stored), "{stored}");
+        }
+        // Cargo was not moved, so its host `bin` is not needed on PATH.
+        assert!(!env("PATH").unwrap().contains(host_bin.to_str().unwrap()));
+        assert_eq!(env("DENO_DIR").as_deref(), Some("/elsewhere"));
+        assert_eq!(env("GOPATH"), Some(go["GOPATH=".len()..].into()));
+        for var in ["GOPATH", "DENO_DIR"] {
+            assert!(
+                line(&format!("host environment variable {var} "))
+                    .contains("[ERROR] OPEN"),
+                "{review}"
+            );
+        }
+    }
+
+    /// Go builds, uv and Deno keep nothing in the store, so only the session
+    /// directory tells whether they can use their caches.
+    #[test]
+    fn a_closed_session_directory_leaves_its_caches_out() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("ai-jail-closed-session-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let _data = EnvVarGuard::set("XDG_DATA_HOME", root.join("data"));
+        let _config = EnvVarGuard::set("XDG_CONFIG_HOME", root.join("xdg"));
+        let session = macos_session_tmpdir_path().unwrap();
+        let closed = vec![session.join("ai-jail-cache")];
+        let deny = Config {
+            deny_paths: closed.clone(),
+            ..Config::default()
+        };
+        let mask = Config {
+            mask: closed,
+            ..Config::default()
+        };
+        for (config, used) in
+            [(Config::default(), true), (deny, false), (mask, false)]
+        {
+            let launch =
+                crate::finalize_launch_config(config, &project, false).unwrap();
+            let mut cmd = Command::new("true");
+            apply_child_env(&mut cmd, &launch.config, None, None);
+            let review = crate::onboarding::render_effective_access(
+                &launch.config,
+                &project,
+                "bash",
+                None,
+                &[],
+            )
+            .unwrap();
+            let is_set =
+                |var: &str| cmd.get_envs().any(|(name, _)| name == var);
+            for var in
+                ["GOCACHE", "UV_CACHE_DIR", "DENO_DIR", "npm_config_cache"]
+            {
+                assert_eq!(is_set(var), used, "{var}");
+                assert_eq!(review.contains(var), used, "{var} in {review}");
+            }
+            for var in ["CARGO_HOME", "GOPATH", "YARN_GLOBAL_FOLDER"] {
+                assert!(is_set(var) && review.contains(var), "{var}");
+            }
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn an_inherited_npm_cache_counts_in_any_case() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _data = EnvVarGuard::set("XDG_DATA_HOME", "/nonexistent/data");
+        let _host = EnvVarGuard::set("NPM_CONFIG_CACHE", "/nonexistent/npm");
+        let npm = |rw_maps: Vec<PathBuf>| -> Vec<(String, String)> {
+            let config = Config {
+                inherit_env: Some(true),
+                rw_maps,
+                ..Config::default()
+            };
+            let project = Path::new("/tmp/test-project");
+            let config = crate::finalize_launch_config(config, project, true)
+                .unwrap()
+                .config;
+            let mut cmd = Command::new("true");
+            apply_child_env(&mut cmd, &config, None, None);
+            cmd.get_envs()
+                .filter(|(name, _)| {
+                    name.eq_ignore_ascii_case("npm_config_cache")
+                })
+                .filter_map(|(name, value)| {
+                    Some((name.to_str()?.into(), value?.to_str()?.into()))
+                })
+                .collect()
+        };
+        let pair = |name: &str, value: &str| vec![(name.into(), value.into())];
+        let own = macos_session_tmpdir_path().unwrap();
+        let own = own.join("ai-jail-cache/npm").display().to_string();
+        assert_eq!(npm(vec![]), pair("npm_config_cache", &own));
+        // Mapping the host's location keeps it.
+        assert_eq!(
+            npm(vec!["/nonexistent/npm".into()]),
+            pair("NPM_CONFIG_CACHE", "/nonexistent/npm")
+        );
+    }
+
+    #[test]
     fn macos_writable_paths_empty_in_lockdown() {
         let config = Config {
             lockdown: Some(true),
@@ -6813,6 +7195,7 @@ mod tests {
 
     #[test]
     fn build_sets_child_tmpdir_to_session_dir() {
+        let _env = ENV_LOCK.lock().unwrap();
         let Some(root) = validated_macos_tmpdir() else {
             return;
         };

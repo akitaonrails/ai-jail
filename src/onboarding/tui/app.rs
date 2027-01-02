@@ -256,7 +256,10 @@ impl CapabilityId {
         match self {
             Self::ModelApi => "Filtered model API access",
             Self::HarnessState => "Host harness login/state",
-            Self::Dependencies => "Dependency tools and download hosts",
+            Self::Dependencies if crate::sandbox::REGISTRY_EGRESS => {
+                "Dependency tools and download hosts"
+            }
+            Self::Dependencies => "Dependency tools and caches",
             Self::FullSsh => "Full host SSH access",
             Self::RestrictedSsh => "Selected SSH keys (fresh agent)",
             Self::FullGithub => "Full host GitHub token",
@@ -276,8 +279,11 @@ impl CapabilityId {
             Self::HarnessState => {
                 "You want to reuse the host login and persist harness settings or history."
             }
-            Self::Dependencies => {
+            Self::Dependencies if crate::sandbox::REGISTRY_EGRESS => {
                 "The project needs package managers, registries, or development tools."
+            }
+            Self::Dependencies => {
+                "The project needs package managers or development tools."
             }
             Self::FullSsh => {
                 "The harness must use arbitrary host SSH identities and selected-key SSH is too narrow."
@@ -795,6 +801,12 @@ impl<'a> App<'a> {
                     self.harness
                 )
             }
+            CapabilityId::Dependencies if !crate::sandbox::REGISTRY_EGRESS => {
+                format!(
+                    "Allows\n{} and its child processes can use development tools and jail-only caches, which keep downloaded dependencies between launches.\n\nNot included\nNo download host opens. Allow one by name, or open the network, to download dependencies.\n\nStill private\nYour real host dependency caches are not shared.\n\nRisk\nDownloaded packages run inside the jail.\n\n{saved}",
+                    self.harness
+                )
+            }
             CapabilityId::Dependencies => format!(
                 "Allows\n{} and its child processes can use development tools, persistent jail-only caches, and standard package registries.\n\nStill private\nYour real host dependency caches are not shared.\n\nRisk\nRegistries can receive readable jail data, and downloaded packages run inside the jail.\n\n{saved}",
                 self.harness
@@ -863,8 +875,13 @@ impl<'a> App<'a> {
                 self.harness
             ),
             CapabilityId::UnrestrictedNetwork => {
+                let filtered = if crate::sandbox::REGISTRY_EGRESS {
+                    "model APIs and package registries"
+                } else {
+                    "model APIs"
+                };
                 let mut text = format!(
-                    "OPEN access\n{} and its child processes can connect to any public, private, or local-network destination.\n\nWhen closed\nSelected model APIs and package registries may still work through filtered access. Fully closed blocks all destinations.\n\nRisk\nAny readable jail data can be sent to any reachable service.",
+                    "OPEN access\n{} and its child processes can connect to any public, private, or local-network destination.\n\nWhen closed\nSelected {filtered} may still work through filtered access. Fully closed blocks all destinations.\n\nRisk\nAny readable jail data can be sent to any reachable service.",
                     self.harness
                 );
                 let project_conflicts =
@@ -2301,6 +2318,37 @@ mod tests {
         assert!(app.displayed_enabled(CapabilityId::Loopback));
         assert!(!app.displayed_enabled(CapabilityId::FullGithub));
         assert_eq!(app.active_preset(), None);
+    }
+
+    #[test]
+    fn the_dependency_choice_names_hosts_only_where_it_opens_them() {
+        let mut selection = Selection {
+            dependency_hosts: true,
+            ..Selection::default()
+        };
+        let summary = crate::onboarding::summary_text(
+            &selection,
+            "claude",
+            Path::new("/nonexistent"),
+            None,
+        );
+        let app = app(&mut selection);
+        let choice = CapabilityId::Dependencies;
+        let network = app.detail(CapabilityId::UnrestrictedNetwork);
+        for (text, hosts) in [
+            (choice.label().to_string(), "download hosts"),
+            (choice.use_when().to_string(), "registries"),
+            (app.detail(choice), "package registries"),
+            (dependency_grant("claude", None).render(), "npmjs.org"),
+            (network, "package registries"),
+            (summary, "dependency hosts"),
+        ] {
+            assert_eq!(
+                text.contains(hosts),
+                crate::sandbox::REGISTRY_EGRESS,
+                "{text}"
+            );
+        }
     }
 
     #[test]
