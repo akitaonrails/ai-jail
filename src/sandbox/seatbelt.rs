@@ -5175,6 +5175,60 @@ mod tests {
         }
     }
 
+    /// Go builds, uv and Deno keep nothing in the store, so only the session
+    /// directory tells whether they can use their caches.
+    #[test]
+    fn a_closed_session_directory_leaves_its_caches_out() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("ai-jail-closed-session-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let _data = EnvVarGuard::set("XDG_DATA_HOME", root.join("data"));
+        let _config = EnvVarGuard::set("XDG_CONFIG_HOME", root.join("xdg"));
+        let session = macos_session_tmpdir_path().unwrap();
+        let closed = vec![session.join("ai-jail-cache")];
+        let deny = Config {
+            deny_paths: closed.clone(),
+            ..Config::default()
+        };
+        let mask = Config {
+            mask: closed,
+            ..Config::default()
+        };
+        for (config, used) in
+            [(Config::default(), true), (deny, false), (mask, false)]
+        {
+            let launch =
+                crate::finalize_launch_config(config, &project, false).unwrap();
+            let mut cmd = Command::new("true");
+            apply_child_env(&mut cmd, &launch.config, None, None);
+            let review = crate::onboarding::render_effective_access(
+                &launch.config,
+                &project,
+                "bash",
+                None,
+                &[],
+            )
+            .unwrap();
+            let is_set =
+                |var: &str| cmd.get_envs().any(|(name, _)| name == var);
+            for var in
+                ["GOCACHE", "UV_CACHE_DIR", "DENO_DIR", "npm_config_cache"]
+            {
+                assert_eq!(is_set(var), used, "{var}");
+                assert_eq!(review.contains(var), used, "{var} in {review}");
+            }
+            for var in ["CARGO_HOME", "GOPATH", "YARN_GLOBAL_FOLDER"] {
+                assert!(is_set(var) && review.contains(var), "{var}");
+            }
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn an_inherited_npm_cache_counts_in_any_case() {
         let _lock = ENV_LOCK.lock().unwrap();

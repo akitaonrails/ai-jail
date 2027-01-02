@@ -643,8 +643,9 @@ home ai-jail sets the variable each tool reads instead:
   settings and cache everywhere, pass `--rw-map ~/.cargo`.
 - A tool keeps its own location if you pass its variable with `--env`, or map
   the directory where it keeps its downloads. ai-jail then adds no access for
-  it. It also leaves out a cache that you deny or make read-only, and one that
-  has a link where the tool would write.
+  it. It also leaves out a cache that you deny, mask or make read-only, in the
+  store or in the temporary directory, and one that has a link where the tool
+  would write.
 - The variables win over a cache location in a project's own config, such as
   `cache` in `.npmrc` or `cache-dir` for uv. Pass the variable with `--env` to
   use the project's location.

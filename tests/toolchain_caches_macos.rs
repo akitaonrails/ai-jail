@@ -580,6 +580,36 @@ fn a_refused_launch_leaves_no_session_caches_behind() {
     }
 }
 
+/// The user closes the directory that the session caches would be in.
+#[test]
+fn a_closed_session_directory_gets_no_caches() {
+    require_any_sandbox!();
+    for (flag, path) in [
+        ("--deny-path", "$tmpdir/ai-jail-cache"),
+        ("--mask", "$tmpdir/ai-jail-cache"),
+        ("--mask", "$tmpdir/ai-jail-c*"),
+        ("--map", "$tmpdir"),
+    ] {
+        let tree = Tree::new("closed-session");
+        let before = format!("set -- {flag} \"{path}\" \"$@\";");
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", &exec_with_tmpdir(&before)])
+            .arg(ai_jail());
+        let output = tree.run_command(
+            command,
+            &[],
+            "echo \"[${GOCACHE-}${UV_CACHE_DIR-}${DENO_DIR-}\
+             ${npm_config_cache-}]\"; touch \"$CARGO_HOME/registry\"",
+        );
+        let stdout = assert_ok(&output);
+        let (tmpdir, caches) = stdout.trim().split_once('\n').unwrap();
+        assert_eq!(caches, "[]", "{flag} {path}");
+        assert!(tree.store().join("cargo/registry").exists());
+        assert!(!Path::new(tmpdir).exists(), "{flag} {path}");
+    }
+}
+
 #[test]
 fn a_link_is_not_used_as_the_temporary_directory() {
     require_any_sandbox!();

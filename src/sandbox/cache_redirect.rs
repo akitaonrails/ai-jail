@@ -227,7 +227,8 @@ fn clear(dir: &Path) -> Result<(), String> {
 
 /// Decide which package managers get a cache in this launch, in the jail-owned
 /// store or for the session, and create its directory. A dry run reports the
-/// same plan without creating anything.
+/// same plan without creating anything, so a glob that would match only a new
+/// directory does not count there.
 pub(crate) fn plan(
     config: &Config,
     project: &Path,
@@ -273,11 +274,7 @@ pub(crate) fn plan_in(
     dry_run: bool,
     host_env: impl Fn(&str) -> Option<OsString>,
 ) -> (CachePlan, SessionCaches) {
-    let Places {
-        home,
-        store,
-        session,
-    } = places;
+    let Places { store, session, .. } = places;
     let mut caches = requested(config, places, host_env);
     let usable = |dir: &Path, ready: Result<(), String>| {
         if let Err(e) = &ready {
@@ -310,24 +307,24 @@ pub(crate) fn plan_in(
     }
     caches.retain(|cache| usable(&cache.dir, cache.prepare(dry_run)));
     // After creating them, because a glob matches only what exists.
-    let closed = closed_paths(config, project, home, store);
+    let closed = closed_paths(config, project, places);
+    let is_closed =
+        |path: &PathBuf| closed.iter().any(|dir| path.starts_with(dir));
+    // The directory too: in the session it is apart from what is kept, and
+    // some tools keep nothing.
     caches.retain(|cache| {
-        !cache
-            .kept
-            .iter()
-            .any(|path| closed.iter().any(|dir| path.starts_with(dir)))
+        !is_closed(&cache.dir) && !cache.kept.iter().any(is_closed)
     });
     (CachePlan { caches }, session_caches)
 }
 
 /// What the user makes read-only or denies, as the profile will: with globs
-/// and exceptions applied. A glob that cannot match in the store is skipped:
-/// expanding it would search the whole project once more.
+/// and exceptions applied. A glob that cannot match where the caches are is
+/// skipped: expanding it would search the whole project once more.
 fn closed_paths(
     config: &Config,
     project: &Path,
-    home: &Path,
-    store: &Path,
+    places: &Places,
 ) -> Vec<PathBuf> {
     let expand = |paths: &[PathBuf], exceptions: &[PathBuf]| {
         let paths: Vec<_> = paths
@@ -338,7 +335,8 @@ fn closed_paths(
                 }
                 let (base, _) = super::glob_base_and_pattern(path, project);
                 let base = canonicalize_existing_prefix(&base);
-                store.starts_with(&base) || base.starts_with(store)
+                let mut dirs = places.session.iter().chain([&places.store]);
+                dirs.any(|dir| dir.starts_with(&base) || base.starts_with(dir))
             })
             .cloned()
             .collect();
@@ -348,7 +346,8 @@ fn closed_paths(
     let hidden = config
         .hide_dotdirs
         .iter()
-        .map(|name| home.join(format!(".{}", name.trim_start_matches('.'))));
+        .map(|name| format!(".{}", name.trim_start_matches('.')))
+        .map(|name| places.home.join(name));
     maps.map(|map| config::map_source(map))
         .chain(hidden)
         .chain(expand(&config.mask, &config.mask_exceptions))
@@ -741,6 +740,42 @@ mod tests {
             ..Config::default()
         };
         assert_eq!(names(mask), all_but(&["GOPATH", "YARN_GLOBAL_FOLDER"]));
+
+        // The directory for this launch: all of it, what is around it, and
+        // one cache by a glob.
+        let in_store = ["CARGO_HOME", "GOPATH", "YARN_GLOBAL_FOLDER"];
+        let session = root.join("session");
+        let paths = vec![session.clone()];
+        for config in [
+            Config {
+                deny_paths: paths.clone(),
+                ..Config::default()
+            },
+            Config {
+                mask: paths.clone(),
+                ..Config::default()
+            },
+            Config {
+                ro_maps: paths.clone(),
+                ..Config::default()
+            },
+            Config {
+                overlay_maps: paths,
+                ..Config::default()
+            },
+        ] {
+            assert_eq!(names(config), in_store);
+        }
+        let config = Config {
+            deny_paths: vec![root.join("s*")],
+            ..Config::default()
+        };
+        assert_eq!(names(config), in_store);
+        let config = Config {
+            mask: vec![session.join("u?")],
+            ..Config::default()
+        };
+        assert_eq!(names(config), all_but(&["UV_CACHE_DIR"]));
         std::fs::remove_dir_all(&root).unwrap();
     }
 

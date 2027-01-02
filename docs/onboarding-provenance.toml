@@ -51,6 +51,7 @@ verified_by = [
   "sandbox::cache_redirect::tests::a_cache_that_fails_preflight_is_left_out",
   "sandbox::cache_redirect::tests::programs_are_not_dependency_data",
   "sandbox::cache_redirect::tests::session_caches_start_empty_and_are_removed",
+  "sandbox::cache_redirect::tests::a_denied_cache_is_left_out",
 ]
 guide_sections = ["Capability review"]
 
