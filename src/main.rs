@@ -1960,6 +1960,11 @@ fn run(
             )?;
             // Writes below can fail: the terminal may be closed by now.
             use std::io::Write as _;
+            let outcome = if signals::cancellation_signal().is_some() {
+                onboarding::Outcome::Cancel
+            } else {
+                outcome
+            };
             let (mut profile, save, launch) = match outcome {
                 onboarding::Outcome::SaveAndLaunch(profile) => {
                     (profile, true, true)

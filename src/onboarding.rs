@@ -1865,7 +1865,7 @@ fn run_sequential(
         return Ok(Outcome::Cancel);
     }
     if effective_has_open_authority(&finalized.config, project)?
-        && !open_confirmation(&prompt(
+        && !open_confirmation(&prepared_prompt(
             "Complete effective access contains OPEN authority. Type OPEN to continue: ",
         )?)
     {
@@ -1873,7 +1873,7 @@ fn run_sequential(
     }
     proposed.finalized = Some(finalized);
     if configure_only {
-        return if prompt("Save this project profile? [y/N] ")?
+        return if prepared_prompt("Save this project profile? [y/N] ")?
             .eq_ignore_ascii_case("y")
         {
             Ok(Outcome::SaveOnly(proposed))
@@ -1881,7 +1881,8 @@ fn run_sequential(
             Ok(Outcome::Cancel)
         };
     }
-    match prompt("Save and launch [s], launch once [o], cancel [q]: ")?.as_str()
+    match prepared_prompt("Save and launch [s], launch once [o], cancel [q]: ")?
+        .as_str()
     {
         "s" => Ok(Outcome::SaveAndLaunch(proposed)),
         "o" => Ok(Outcome::LaunchOnce(proposed)),
@@ -2068,19 +2069,71 @@ fn open_confirmation(value: &str) -> bool {
 }
 
 fn prompt(label: &str) -> Result<String, String> {
-    if write!(io::stderr(), "{label}").is_err() {
+    prompt_with_reader(label, || {
+        read_answer(&mut io::stdin().lock(), prompt_cancelled)
+    })
+}
+
+fn prepared_prompt(label: &str) -> Result<String, String> {
+    if !cfg!(target_os = "macos") {
+        return prompt(label);
+    }
+    prompt_with_reader(label, || {
+        let (answer, input) = std::sync::mpsc::channel();
+        // A deferred signal may arrive just before the terminal read blocks,
+        // or be delivered to another thread. The launch owner must be able to
+        // clean up even if the terminal read cannot return. On cancellation the
+        // process exits, so the blocked reader can be left to that exit.
+        std::thread::Builder::new().spawn(move || {
+            let result = read_answer(&mut io::stdin().lock(), prompt_cancelled);
+            let _ = answer.send(result);
+        })?;
+        wait_for_answer(&input, prompt_cancelled)
+    })
+}
+
+fn prompt_cancelled() -> bool {
+    crate::signals::cancellation_signal().is_some()
+}
+
+fn prompt_with_reader(
+    label: &str,
+    read: impl FnOnce() -> io::Result<Option<String>>,
+) -> Result<String, String> {
+    let mut stderr = io::stderr();
+    if write!(stderr, "{label}")
+        .and_then(|()| stderr.flush())
+        .is_err()
+    {
         // The terminal was closed, so nobody can answer.
         return Ok("q".into());
     }
-    let cancelled = || crate::signals::cancellation_signal().is_some();
-    let line = read_answer(&mut io::stdin().lock(), cancelled)
-        .map_err(|e| e.to_string())?;
-    if cancelled() {
+    let line = read();
+    if prompt_cancelled() {
         // After the `^C`. Closing the terminal is another way to get here.
-        let _ = writeln!(io::stderr());
+        let _ = writeln!(stderr);
+        return Ok("q".into());
     }
-    let line = line.unwrap_or_else(|| "q".into());
+    let line = line
+        .map_err(|e| e.to_string())?
+        .unwrap_or_else(|| "q".into());
     Ok(line.trim_end_matches(['\r', '\n']).to_string())
+}
+
+fn wait_for_answer(
+    input: &std::sync::mpsc::Receiver<io::Result<Option<String>>>,
+    cancelled: impl Fn() -> bool,
+) -> io::Result<Option<String>> {
+    while !cancelled() {
+        match input.recv_timeout(std::time::Duration::from_millis(100)) {
+            Ok(answer) => return answer,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(io::Error::other("The terminal reader stopped"));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// The next line, or `None` at the end of the input and when a signal cancels.
@@ -3644,6 +3697,17 @@ mod tests {
                 self.0[0] = Some(&text[read..]);
             }
         }
+    }
+
+    #[test]
+    fn a_prepared_prompt_cancels_while_the_terminal_reader_is_blocked() {
+        let (_waiting_reader, input) = std::sync::mpsc::channel();
+        let checks = std::cell::Cell::new(0);
+        let cancelled = || {
+            checks.set(checks.get() + 1);
+            checks.get() == 2
+        };
+        assert_eq!(wait_for_answer(&input, cancelled).unwrap(), None);
     }
 
     #[test]
